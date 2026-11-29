@@ -423,14 +423,31 @@ function Stop-LeftoverRuntimeContainers {
     , $stopped.ToArray()
 }
 
-function Test-ContainerRunning {
+# The state of a container, read by `docker inspect`: 'running', 'stopped', 'absent', or 'unknown' (M4-1D1).
+# 'absent' only when inspect exits non-zero AND its message says that THIS container does not exist ("No such object: <name>" or
+# "No such container: <name>"). A non-zero exit alone is never an absence: a daemon failure, a timeout, or any other error is 'unknown',
+# and so are an exception, an empty answer, and an answer that is neither `true` nor `false`. No Docker text is kept.
+function Get-ContainerState {
     param([Parameter(Mandatory)][string]$Container)
-    $r = Invoke-DockerCli -Arguments @('inspect', '--format', '{{.State.Running}}', $Container)
-    if ($r.ExitCode -ne 0) { return $false }   # a container that does not exist is not running
-    $r.Output.Trim() -eq 'true'
+    try {
+        $r = Invoke-DockerCli -Arguments @('inspect', '--format', '{{.State.Running}}', $Container)
+        if ($r.ExitCode -ne 0) {
+            if (([string]$r.Error) -cmatch ('(?m)\bNo such (object|container): ' + [regex]::Escape($Container) + '\s*$')) { return 'absent' }
+            return 'unknown'
+        }
+        switch -CaseSensitive (([string]$r.Output).Trim()) { 'true' { return 'running' } 'false' { return 'stopped' } default { return 'unknown' } }
+    } catch { return 'unknown' }
 }
 
-# docker stop, then docker kill if needed, then a confirmation by docker inspect (R24.11).
+# $true unless the container is CONFIRMED not running (stopped, or certainly absent). A state that cannot be read (unknown) answers $true:
+# "possibly running", so no caller treats a failed inspect as a stop (M4-1D1).
+function Test-ContainerRunning {
+    param([Parameter(Mandatory)][string]$Container)
+    (Get-ContainerState -Container $Container) -cnotin @('stopped', 'absent')
+}
+
+# docker stop, then docker kill if needed, then a confirmation by docker inspect (R24.11). The result is $true only when the container is
+# confirmed stopped or confirmed absent; a state that cannot be read is not a confirmation (stop and kill are still tried).
 function Stop-ContainerConfirmed {
     param([Parameter(Mandatory)][string]$Container)
     if (-not (Test-ContainerRunning -Container $Container)) { return $true }
@@ -1427,4 +1444,4 @@ function Write-LauncherFactsFile {
     if (-not $v.Ok) { return [pscustomobject]@{ Ok = $false; Code = 'facts_verify_failed'; Sha256 = $null } }
     [pscustomobject]@{ Ok = $true; Code = $null; Sha256 = $w.Sha256 }
 }
-Export-ModuleMember -Function Get-LauncherConstants, Invoke-DockerCli, Set-DockerCliInvoker, Set-LauncherTimeHooks, Enter-RunLock, Enter-DiscoveryLocks, Exit-ConformanceMutex, Exit-RunLock, New-DiscoveryRunId, Test-RunIdFormat, Get-RunPaths, Test-RunIdFree, Write-TextAtomically, Get-AtomicReplaceSettings, Get-LastAtomicReplace, Test-TransientReplaceDenial, Write-ReasonFile, New-LeaseNonce, New-RunLease, Step-LeaseHeartbeat, Revoke-RunLease, Stop-LeftoverRuntimeContainers, Test-ContainerRunning, Stop-ContainerConfirmed, Set-InterruptedRuns, Get-ContainerName, New-ContainerCreateArgs, Get-ExpectedMountTargets, Get-MountInspection, Test-LaunchGate, Invoke-RunExport, Invoke-VolumeOwnerHelper, Get-VolumeKind, Get-RunVolumes, Write-LauncherRecord, Wait-RuntimeContainer, ConvertTo-FlatList, Test-EvidenceSaved, Remove-OwnRunContainer, Invoke-DiscoveryStart, Get-LauncherFactsContract, Test-LauncherFactsValues, New-LauncherFactsText, Test-LauncherFactsText, Test-LauncherFactsBytes, Write-FileExclusive, Write-LauncherFactsFile, Invoke-BoundedProcess, Invoke-DockerCliCapture, Test-PropagationDelayValue, Get-CreatedContainerImage, ConvertTo-RuntimeReportRecord, Get-RuntimeExitReport, Get-ReasonSummary, Get-RunOutcome, Test-UnstoppedRunRetained, Get-UnstoppedRunRetainedCount, Remove-RunVolume, Get-VolumeKeepReason, Get-VolumeKeepReasons, Test-RunNormalEnd, Test-ExportFinalVerified, Test-RunVolumeIdentity, Test-LauncherRunSeconds, Get-LauncherRunLimitMs, Get-LauncherRunConfigLimit
+Export-ModuleMember -Function Get-LauncherConstants, Invoke-DockerCli, Set-DockerCliInvoker, Set-LauncherTimeHooks, Enter-RunLock, Enter-DiscoveryLocks, Exit-ConformanceMutex, Exit-RunLock, New-DiscoveryRunId, Test-RunIdFormat, Get-RunPaths, Test-RunIdFree, Write-TextAtomically, Get-AtomicReplaceSettings, Get-LastAtomicReplace, Test-TransientReplaceDenial, Write-ReasonFile, New-LeaseNonce, New-RunLease, Step-LeaseHeartbeat, Revoke-RunLease, Stop-LeftoverRuntimeContainers, Test-ContainerRunning, Get-ContainerState, Stop-ContainerConfirmed, Set-InterruptedRuns, Get-ContainerName, New-ContainerCreateArgs, Get-ExpectedMountTargets, Get-MountInspection, Test-LaunchGate, Invoke-RunExport, Invoke-VolumeOwnerHelper, Get-VolumeKind, Get-RunVolumes, Write-LauncherRecord, Wait-RuntimeContainer, ConvertTo-FlatList, Test-EvidenceSaved, Remove-OwnRunContainer, Invoke-DiscoveryStart, Get-LauncherFactsContract, Test-LauncherFactsValues, New-LauncherFactsText, Test-LauncherFactsText, Test-LauncherFactsBytes, Write-FileExclusive, Write-LauncherFactsFile, Invoke-BoundedProcess, Invoke-DockerCliCapture, Test-PropagationDelayValue, Get-CreatedContainerImage, ConvertTo-RuntimeReportRecord, Get-RuntimeExitReport, Get-ReasonSummary, Get-RunOutcome, Test-UnstoppedRunRetained, Get-UnstoppedRunRetainedCount, Remove-RunVolume, Get-VolumeKeepReason, Get-VolumeKeepReasons, Test-RunNormalEnd, Test-ExportFinalVerified, Test-RunVolumeIdentity, Test-LauncherRunSeconds, Get-LauncherRunLimitMs, Get-LauncherRunConfigLimit

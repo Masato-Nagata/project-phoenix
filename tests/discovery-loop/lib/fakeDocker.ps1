@@ -132,7 +132,7 @@ function New-FakeDocker {
             }
             'inspect' {
                 $name = & $key $Arguments[-1]; $c = $s.Containers[$name]
-                if ($null -eq $c) { return (& $no 'Error: No such object') }
+                if ($null -eq $c) { return (& $no ('Error: No such object: ' + $Arguments[-1])) }
                 $format = & $argAfter '--format'
                 if ($format -like '{{.Image}}|*') {
                     if ($s.ImageInspectFails) { return (& $no 'Error: inspect failed') }
