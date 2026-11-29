@@ -996,6 +996,96 @@ public static class PhoenixTestAbandon {
     $everything = $lr.Text + "`n" + [string]$reason + "`n" + ($script:c2Log -join "`n") + "`n" + (ConvertTo-Json -InputObject $res -Depth 8)
     Test-Case 'C2 no leak: a refused line with a marker value leaves neither the marker nor the nonce in the Launcher record, the Reason_File, the log, or the result; the report is refused (report_value_invalid)' ($lr.Rec['runtimeReport']['reportCode'] -ceq 'report_value_invalid' -and $nonceArg.Length -eq 32 -and -not $everything.Contains($marker) -and -not $everything.Contains($nonceArg) -and $null -ne $reason)
 
+    # ---- C1d (task 4.13, R19.2, R19.9): a synthetic credential canary in the Launcher's process environment reaches no Launcher output.
+    # Fake Docker only; this is NOT the formal 4.13 measurement with the real Launcher and runtime (later, 4.14). The runtime side (records,
+    # blobs, manifest) is covered by the existing TypeScript tests. The canary value is never printed; only labels and counts are.
+    $cnName = 'PHOENIX_C1D_SYNTHETIC_CANARY_API_KEY'
+    $cnValue = 'PHXC1D' + [guid]::NewGuid().ToString('N')
+    $cnPreset = Test-Path -LiteralPath "env:$cnName"
+    function Get-CanaryCorpus {
+        param([string]$Root, $Fake, $LogLines, $All)
+        $parts = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in @(Get-ChildItem -LiteralPath $Root -Recurse -File -Force)) {
+            $b = $null; try { $b = [IO.File]::ReadAllBytes($f.FullName) } catch { }
+            $parts.Add([pscustomobject]@{ Label = 'file:' + [IO.Path]::GetRelativePath($Root, $f.FullName).Replace('\', '/'); Bytes = $b })
+        }
+        $res = @($All | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties.Name -contains 'Code' })
+        $streams = @($All | Where-Object { -not ($_ -is [pscustomobject] -and $_.PSObject.Properties.Name -contains 'Code') } | ForEach-Object { [string]$_ })
+        $parts.Add([pscustomobject]@{ Label = 'docker-calls'; Bytes = $(if ($null -eq $Fake) { $null } else { $utf8.GetBytes((@($Fake.State.Calls) -join "`n")) }) })
+        $parts.Add([pscustomobject]@{ Label = 'log'; Bytes = $(if ($null -eq $LogLines) { $null } else { $utf8.GetBytes((@($LogLines) -join "`n")) }) })
+        $parts.Add([pscustomobject]@{ Label = 'streams'; Bytes = $utf8.GetBytes(($streams -join "`n")) })
+        $parts.Add([pscustomobject]@{ Label = 'result'; Bytes = $(if ($res.Count -eq 1) { $utf8.GetBytes((ConvertTo-Json -InputObject $res[0] -Depth 8)) } else { $null }) })
+        , $parts.ToArray()
+    }
+    # clean only when every required source is present and readable and no needle occurs (UTF-8 or UTF-16LE); empty or incomplete is never clean
+    function Find-CanaryLeak {
+        param([object[]]$Parts, [string[]]$Needles)
+        if ($null -eq $Parts -or $Parts.Count -eq 0) { return [pscustomobject]@{ Status = 'empty'; Hits = @() } }
+        foreach ($req in @('docker-calls', 'log', 'streams', 'result')) { if (@($Parts | Where-Object { $_.Label -ceq $req }).Count -ne 1) { return [pscustomobject]@{ Status = 'incomplete'; Hits = @($req) } } }
+        if (@($Parts | Where-Object { $_.Label -like 'file:*' }).Count -eq 0) { return [pscustomobject]@{ Status = 'incomplete'; Hits = @('file:') } }
+        $bad = @($Parts | Where-Object { $null -eq $_.Bytes } | ForEach-Object { $_.Label }); if ($bad.Count -gt 0) { return [pscustomobject]@{ Status = 'incomplete'; Hits = $bad } }
+        $l1 = [System.Text.Encoding]::Latin1
+        $forms = @(foreach ($n in $Needles) { $l1.GetString($utf8.GetBytes($n)); $l1.GetString([System.Text.Encoding]::Unicode.GetBytes($n)) })
+        $hits = @(foreach ($p in $Parts) { $s = $l1.GetString([byte[]]$p.Bytes); if (@($forms | Where-Object { $s.Contains($_, [StringComparison]::Ordinal) }).Count -gt 0) { $p.Label } })
+        [pscustomobject]@{ Status = $(if ($hits.Count -gt 0) { 'leak' } else { 'clean' }); Hits = $hits }
+    }
+    $cnRuns = @{}
+    Test-Case 'C1d canary: the synthetic canary variable is not preset in this process (nothing real is overwritten)' (-not $cnPreset)
+    if (-not $cnPreset) {
+        try {
+            [Environment]::SetEnvironmentVariable($cnName, $cnValue, 'Process')
+            foreach ($mode in @('complete', 'error_end')) {
+                $root = New-TestRepo; $fake = Install-Fake $root
+                if ($mode -ceq 'error_end') { $fake.State.ExitCodeOnEnd = '1' } else { $fake.State.OnStart = { param($name, $s) $c = $s.Containers[$name]; $vol = ($c.Mounts | Where-Object { $_.Destination -eq '/run/out' }).Source; [void](New-TestSealedRun -Dir $s.Volumes[$vol]) } }
+                $script:cnLog = [System.Collections.Generic.List[string]]::new()
+                $all = @(Start-C2 -Root $root -Audit 'fixture' -Log { param($m) $script:cnLog.Add([string]$m) } *>&1)
+                $cnRuns[$mode] = [pscustomobject]@{ Root = $root; Fake = $fake; Log = @($script:cnLog); All = $all }
+            }
+        } finally { [Environment]::SetEnvironmentVariable($cnName, [NullString]::Value, 'Process') }
+    }
+    Test-Case 'C1d canary: the synthetic variable is removed from the process environment after the runs' (-not (Test-Path -LiteralPath "env:$cnName"))
+    $cnNeedles = @($cnValue, $cnName)
+    $envAllowed = @('PHOENIX_RUN_ID', 'PHOENIX_LEASE_NONCE', 'PHOENIX_LEASE_D_MS', 'HOME')
+    foreach ($mode in @('complete', 'error_end')) {
+        $r = $cnRuns[$mode]
+        if ($null -eq $r) { Test-Case "C1d canary ($mode): the run was executed" $false; continue }
+        $res = @($r.All | Where-Object { $_ -is [pscustomobject] -and $_.PSObject.Properties.Name -contains 'Code' })
+        $corpus = Get-CanaryCorpus -Root $r.Root -Fake $r.Fake -LogLines $r.Log -All $r.All
+        $scan = Find-CanaryLeak -Parts $corpus -Needles $cnNeedles
+        $files = @($corpus | Where-Object { $_.Label -like 'file:*' })
+        $hasRecord = @($files | Where-Object { $_.Label -like '*.launcher.json' }).Count -ge 1
+        $hasReason = @($files | Where-Object { $_.Label -like '*/REASON.json' }).Count -ge 1
+        $creates = @($r.Fake.State.Calls | Where-Object { $_ -like 'create *' })
+        $envArgs = @(foreach ($c in $creates) { [regex]::Matches($c, '--env (\S+)') | ForEach-Object { $_.Groups[1].Value } })
+        $envOk = $creates.Count -eq 1 -and $envArgs.Count -gt 0 -and @($envArgs | Where-Object { $_ -notmatch '^([A-Z_]+)=' -or $envAllowed -cnotcontains ($_ -replace '=.*$', '') }).Count -eq 0 -and -not ($creates[0] -match '--env-file|--env [A-Za-z_]+(\s|$)')
+        $codeOk = if ($mode -ceq 'complete') { $res.Count -eq 1 -and $res[0].Code -ceq 'complete' } else { $res.Count -eq 1 -and $res[0].Code -cne 'complete' }
+        $reasonOk = if ($mode -ceq 'complete') { -not $hasReason } else { $hasReason }
+        Test-Case "C1d canary ($mode): with a synthetic canary in the environment, neither its value nor its name occurs in any file the Launcher left under the repository root (Launcher record, Reason_File, lease, export), the Docker calls, the log, the PowerShell streams, or the result; the corpus is complete" ($codeOk -and $scan.Status -ceq 'clean' -and $files.Count -gt 0 -and $hasRecord -and $reasonOk -and $r.Log.Count -gt 0 -and $r.Fake.State.Calls.Count -gt 0) "code=$(if ($res.Count -eq 1) { $res[0].Code }) status=$($scan.Status) hits=$($scan.Hits -join ',') files=$($files.Count) record=$hasRecord reason=$hasReason log=$($r.Log.Count)"
+        Test-Case "C1d canary ($mode): the container is created with only the fixed --env NAME=value pairs ($($envAllowed -join ', ')); no --env-file and no pass-through --env NAME" $envOk "envs=$(($envArgs | ForEach-Object { $_ -replace '=.*$', '' }) -join ',')"
+    }
+    $r = $cnRuns['error_end']
+    if ($null -ne $r) {
+        $base = Get-CanaryCorpus -Root $r.Root -Fake $r.Fake -LogLines $r.Log -All $r.All
+        $reasonPart = @($base | Where-Object { $_.Label -like '*/REASON.json' })[0]
+        $plant = { param([string]$Label, [byte[]]$Bytes) @($base | Where-Object { $_.Label -cne $Label }) + @([pscustomobject]@{ Label = $Label; Bytes = $Bytes }) }
+        $pc = @(
+            @{ N = 'the value in the Reason_File (UTF-8)'; P = (& $plant $reasonPart.Label ([byte[]]($reasonPart.Bytes + $utf8.GetBytes($cnValue)))); S = 'leak'; H = $reasonPart.Label },
+            @{ N = 'the value in the log as UTF-16LE'; P = (& $plant 'log' ([System.Text.Encoding]::Unicode.GetBytes("x $cnValue y"))); S = 'leak'; H = 'log' },
+            @{ N = 'the variable name in the Docker calls'; P = (& $plant 'docker-calls' $utf8.GetBytes("create --env $cnName")); S = 'leak'; H = 'docker-calls' },
+            @{ N = 'the value in the PowerShell streams'; P = (& $plant 'streams' $utf8.GetBytes($cnValue)); S = 'leak'; H = 'streams' },
+            @{ N = 'an empty corpus'; P = @(); S = 'empty'; H = $null },
+            @{ N = 'a log that could not be obtained'; P = (& $plant 'log' $null); S = 'incomplete'; H = 'log' },
+            @{ N = 'a corpus without the streams'; P = @($base | Where-Object { $_.Label -cne 'streams' }); S = 'incomplete'; H = 'streams' },
+            @{ N = 'a corpus without any file'; P = @($base | Where-Object { $_.Label -notlike 'file:*' }); S = 'incomplete'; H = 'file:' }
+        )
+        foreach ($c in $pc) {
+            $s = Find-CanaryLeak -Parts $c.P -Needles $cnNeedles
+            Test-Case "C1d canary positive control: $($c.N) gives $($c.S)" ($s.Status -ceq $c.S -and ($null -eq $c.H -or @($s.Hits) -ccontains $c.H)) "status=$($s.Status) hits=$($s.Hits -join ',')"
+        }
+        $planted = Join-Path $r.Root 'discovery/runs/c1d-planted.txt'; [IO.File]::WriteAllText($planted, "x$cnValue`n", $utf8)
+        $s = Find-CanaryLeak -Parts (Get-CanaryCorpus -Root $r.Root -Fake $r.Fake -LogLines $r.Log -All $r.All) -Needles $cnNeedles
+        Test-Case 'C1d canary positive control: a file written under the repository root after the run is collected and reported (the collector really walks the tree)' ($s.Status -ceq 'leak' -and @($s.Hits) -ccontains 'file:discovery/runs/c1d-planted.txt' -and @($s.Hits).Count -eq 1) "status=$($s.Status) hits=$($s.Hits -join ',')"
+    }
     # ---- D. the probe is unchanged
     $root = New-TestRepo; $fake = Install-Fake $root
     $res = Start-Test -Root $root -Profile 'probe'

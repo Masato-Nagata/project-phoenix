@@ -8,6 +8,7 @@
 param([switch]$Generate)
 . (Join-Path $PSScriptRoot 'lib/testlib.ps1')
 Import-Module (Join-Path $script:ToolsDir 'DiscoveryCommon.psm1') -Force -DisableNameChecking
+Import-Module (Join-Path $script:ToolsDir 'BundleIndependent.psm1') -Force -DisableNameChecking
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 $vectorPath = Join-Path $script:RepoRoot 'packages/discovery-loop/test-vectors/bundle-hash/vector.json'
 $vecDir = Join-Path $script:RepoRoot 'packages/discovery-loop/test-vectors'
@@ -45,17 +46,12 @@ function Get-IndependentBundle {
     param([string]$Base, [string[]]$Labels)
     $files = [System.Collections.Generic.List[object]]::new(); $skipped = [System.Collections.Generic.List[string]]::new()
     foreach ($l in $Labels) { Get-BundleEntries -Dir (Join-Path $Base ($l -replace '/', [IO.Path]::DirectorySeparatorChar)) -Rel $l -Files $files -Skipped $skipped }
-    $rootsSorted = [string[]]$Labels.Clone(); [Array]::Sort($rootsSorted, $ordinal)
-    $skippedSorted = $skipped.ToArray(); [Array]::Sort($skippedSorted, $ordinal)
-    $byPath = @{}; foreach ($f in $files) { $byPath[$f.path] = $f }
-    $paths = [string[]]@($files | ForEach-Object { $_.path }); [Array]::Sort($paths, $ordinal)
-    $sorted = [System.Collections.Generic.List[object]]::new(); foreach ($p in $paths) { $sorted.Add([ordered]@{ path = $p; sha256 = $byPath[$p].sha256 }) }
-    $doc = [ordered]@{ hashRule = 'dist-bundle-sha256-v1'; roots = [object[]]$rootsSorted; skippedDirectories = [object[]]$skippedSorted; files = $sorted }
-    $text = ConvertTo-CanonicalJson -Value $doc
-    $bytes = $utf8.GetBytes($text)
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('phx-bundle-' + [guid]::NewGuid().ToString('N') + '.bin')
-    try { [IO.File]::WriteAllBytes($tmp, $bytes); $final = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash.ToLowerInvariant() } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
-    [pscustomobject]@{ Roots = $rootsSorted; Skipped = $skippedSorted; Files = $sorted; Text = $text; Bytes = $bytes; Sha256 = $final }
+    # Order, document, canonical JSON and the final SHA-256 come from the independent module (discovery/tools/BundleIndependent.psm1);
+    # the per-file SHA-256 above (Get-FileHash, raw bytes) and the tree walk stay in this test.
+    $entries = @($files | ForEach-Object { [pscustomobject]@{ Path = $_.path; Sha256 = $_.sha256 } })
+    $d = New-IndependentBundleDocument -Roots $Labels -SkippedDirectories ([string[]]$skipped.ToArray()) -Files $entries
+    if (-not $d.Ok) { throw "independent bundle refused: $($d.Code)" }
+    [pscustomobject]@{ Roots = $d.Roots; Skipped = $d.Skipped; Files = $d.Files; Text = $d.Text; Bytes = $d.Bytes; Sha256 = $d.Sha256 }
 }
 
 $vec = [IO.File]::ReadAllText($vectorPath) | ConvertFrom-Json

@@ -129,7 +129,16 @@ Invoke-TestMain {
     Write-Host '=== Discovery_Override isolation test: unit tests with a fake Docker CLI ===' -ForegroundColor Cyan
     $modSrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'lib/labIsolation.psm1')); $entrySrc = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'test_discovery_network_isolation.ps1'))
     $all = $modSrc + $entrySrc
-    Test-Case 'static: no compose, no network create/rm/connect/disconnect, no exec/stop/restart/kill/pull of any container, no volume command' (-not ($all -cmatch "'compose'|'network',\s*'(create|rm|remove|connect|disconnect|prune)'|'(exec|stop|restart|kill|pull|volume|up|down)'") -and $modSrc.Contains("'--pull', 'never'"))
+    # The forbidden Docker operations are found by their quoted token. The token 'volume' stays forbidden everywhere EXCEPT in the three forms of a
+    # mount TYPE (Type = 'volume', ['Type'] = 'volume', and a comparison -ceq/-cne 'volume'); a Docker volume operation is an argument-list element
+    # (@('volume', ...), , 'volume', -Arguments 'volume'), which none of these forms is. A text scan cannot see a command that is built at run time.
+    $forbiddenOps = "'compose'|'network',\s*'(create|rm|remove|connect|disconnect|prune)'|'(exec|stop|restart|kill|pull|up|down)'"
+    $volumeToken = "(?<!(?:\bType\s*=|\['Type'\]\s*=|-c(?:eq|ne))\s*)'volume'"
+    function Test-ForbiddenDockerText { param([string]$Text) ($Text -cmatch $forbiddenOps) -or ($Text -cmatch $volumeToken) }
+    Test-Case 'static: no compose, no network create/rm/connect/disconnect, no exec/stop/restart/kill/pull of any container, no volume command' (-not (Test-ForbiddenDockerText $all) -and $modSrc.Contains("'--pull', 'never'"))
+    Test-Case 'static control: the legitimate mount type volume is accepted (Type =, [Type] =, -ceq, -cne)' (-not (Test-ForbiddenDockerText "@{ Type = 'volume'; Name = 'x' }`n`$m['Type'] = 'volume'`nif (`$t -cne 'volume') { }`nif (`$t -ceq 'volume') { }"))
+    Test-Case 'static control: every Docker volume operation as an argument-list element is still rejected' ((@('rm', 'create', 'prune', 'ls', 'inspect') | ForEach-Object { (Test-ForbiddenDockerText "Invoke-DockerCli -Arguments @('volume', '$_', 'x')") -and (Test-ForbiddenDockerText "Invoke-DockerCli -Arguments @('docker', 'volume', '$_')") -and (Test-ForbiddenDockerText "Invoke-DockerCli -Arguments 'volume'") -and (Test-ForbiddenDockerText "`$a = @('x','volume')") } | Where-Object { -not $_ }).Count -eq 0)
+    Test-Case 'static control: the other forbidden operations are still rejected' (@("'compose'", "@('network', 'create', 'x')", "@('network','rm')", "@('network', 'connect')", "@('network', 'disconnect')", "@('network', 'prune')", "'exec'", "'stop'", "'restart'", "'kill'", "'pull'", "'up'", "'down'" | Where-Object { -not (Test-ForbiddenDockerText $_) }).Count -eq 0)
     Test-Case 'static: every Docker call goes through Invoke-DockerCli (no direct docker process)' (-not ($all -match "(^|\s)&\s*docker|Start-Process\s+docker|ProcessStartInfo\]::new\('docker"))
     $legacy = Join-Path $script:RepoRoot 'tests/legacy-sample/test_network_isolation.ps1'
     $headBlob = (git -C $script:RepoRoot ls-tree HEAD -- tests/legacy-sample/test_network_isolation.ps1) -replace '^\S+\s+\S+\s+(\S+)\s.*$', '$1'
@@ -145,6 +154,148 @@ Invoke-TestMain {
     $dAll = Test-RuntimeRights -ProbeJson $good -Fixture $good -FixtureExpected @('user', 'docker_socket')
     $blind = @($dAll | Where-Object { $_['id'] -eq 'D-C1' })
     Test-Case 'D control: a fixture that the check does not report as non-compliant makes the control FAIL (a blind check is visible)' ($blind.Count -eq 1 -and $blind[0]['status'] -eq 'FAIL' -and (@($blind[0]['observed']['notReported']) -join ',') -ceq 'user,docker_socket')
+    # ---------------------------------------------------------------- group D, profile run (M4-1C1b); synthetic definitions only, no Docker
+    $IMG = 'sha256:' + ('a' * 64); $RID = 'run-20261128T010203Z-0123456789ab'
+    $exp = New-RunExpectation -ImageId $IMG -RunId $RID
+    $dIds = @((Test-RuntimeRights -ProbeJson $good -Fixture $good -FixtureExpected @('user')) | ForEach-Object { $_['id'] }) -join ','
+    $rwProbe = @{ Config = $good.Config; HostConfig = $good.HostConfig; NetworkSettings = $good.NetworkSettings; Mounts = @(@{ Source = 'C:\x'; Destination = '/probe'; RW = $true }) }
+    $dRw = (Test-RuntimeRights -ProbeJson $rwProbe) | Where-Object { $_['id'] -eq 'D2' }
+    Test-Case 'run profile: the default (probe) profile is unchanged: ids D1, D2, D-C1, and a writable probe mount still fails D2' ($dIds -ceq 'D1,D2,D-C1' -and $dRw['status'] -eq 'FAIL')
+    function New-Fx { param([scriptblock]$Mutate) $f = Get-RunCompliantFixture -ImageId $IMG -RunId $RID; if ($Mutate) { & $Mutate $f }; $f }
+    function Get-V { param($Fx, $E = $exp) $r = Get-RunProfileViolations -C $Fx -Network $lab -RunExpect $E; , [string[]]$r }
+    function Test-V { param([string]$Name, $Fx, [string[]]$Expect, $E = $exp) $v = Get-V $Fx $E; Test-Case $Name (($v -join ',') -ceq ($Expect -join ',')) "got=$($v -join ',')" }
+
+    # the expectation comes from the Launcher and the design, and is compared with the TypeScript constants (read as text only)
+    $att = [IO.File]::ReadAllText((Join-Path $script:RepoRoot 'packages/discovery-loop/src/isolation/attestation.ts'))
+    $blk = [regex]::Match($att, 'EXPECTED_RUN_MOUNT_DESTINATIONS[^=]*=\s*Object\.freeze\(\s*\[(?<b>.*?)\]\s*\.sort\(\)', 'Singleline').Groups['b'].Value
+    $tsTargets = @([regex]::Matches($blk, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    $lt = Get-ExpectedMountTargets -Profile run
+    $ordSort = { param($a) $x = [string[]]@($a); [Array]::Sort($x, [System.StringComparer]::Ordinal); $x -join "`n" }
+    Test-Case 'run profile: the Launcher mount table equals EXPECTED_RUN_MOUNT_DESTINATIONS of attestation.ts (13 entries, Run_Volume and lease directory included)' ($tsTargets.Count -eq 13 -and (& $ordSort $tsTargets) -ceq (& $ordSort $lt) -and $lt -contains '/run/out' -and $lt -contains '/run/lease')
+    $ver = [IO.File]::ReadAllText((Join-Path $script:RepoRoot 'packages/discovery-loop/src/isolation/verify.ts'))
+    $tsMod = @([regex]::Matches([regex]::Match($ver, 'MODULE_ENV_NAMES[^=]*=\s*Object\.freeze\(\[(?<b>[^\]]*)\]', 'Singleline').Groups['b'].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    $tsBase = @([regex]::Matches([regex]::Match($ver, 'RUNTIME_BASE_ENV_NAMES[^=]*=\s*Object\.freeze\(\[(?<b>[^\]]*)\]', 'Singleline').Groups['b'].Value, '"([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+    $en = Get-RunEnvNames
+    Test-Case 'run profile: the environment NAME lists equal MODULE_ENV_NAMES (4) and RUNTIME_BASE_ENV_NAMES (5) of verify.ts' ($tsMod.Count -eq 4 -and $tsBase.Count -eq 5 -and (& $ordSort $tsMod) -ceq (& $ordSort $en.Required) -and (& $ordSort $tsBase) -ceq (& $ordSort $en.Optional))
+
+    # a legitimate definition, the writable Run_Volume included
+    $fx = New-Fx
+    Test-V 'run profile: a legitimate definition is accepted, with the Run_Volume (named volume of this Run) writable' $fx @()
+    $rd = (Test-RuntimeRights -ProbeJson $fx -Profile run -RunExpect $exp)
+    Test-Case 'run profile: Test-RuntimeRights gives D1, D2, D3 and the controls D-C1 and D-C2, all PASS' ((($rd | ForEach-Object { $_['id'] }) -join ',') -ceq 'D1,D2,D3,D-C1,D-C2' -and @($rd | Where-Object { $_['status'] -ne 'PASS' }).Count -eq 0 -and @($rd | Where-Object { $_['control'] }).Count -eq 2)
+    Test-Case 'run profile: a tmpfs entry for /tmp among the mounts is not an extra mount' ((Get-V (New-Fx { param($f) $f.Mounts += @{ Type = 'tmpfs'; Source = ''; Destination = '/tmp'; RW = $true } })).Count -eq 0)
+
+    # mounts
+    Test-V 'run profile: an extra writable mount is refused (not allowed, and not read-only)' (New-Fx { param($f) $f.Mounts += @{ Type = 'bind'; Source = '/host/x'; Destination = '/extra'; RW = $true } }) @('mount_not_allowed', 'mount_rw_not_allowed')
+    Test-V 'run profile: a writable lease directory is refused (only the Run_Volume may be writable)' (New-Fx { param($f) ($f.Mounts | Where-Object { $_.Destination -ceq '/run/lease' })['RW'] = $true }) @('mount_rw_not_allowed')
+    Test-V 'run profile: a read-only Run_Volume is refused' (New-Fx { param($f) ($f.Mounts | Where-Object { $_.Destination -ceq '/run/out' })['RW'] = $false }) @('run_volume_not_rw')
+    Test-V 'run profile: the Run_Volume as a bind mount is refused (no host path may receive Run records)' (New-Fx { param($f) $m = $f.Mounts | Where-Object { $_.Destination -ceq '/run/out' }; $m['Type'] = 'bind' }) @('run_volume_type')
+    Test-V 'run profile: the volume of another Run is refused' (New-Fx { param($f) ($f.Mounts | Where-Object { $_.Destination -ceq '/run/out' })['Name'] = 'phoenix-run-run-20261128T010203Z-ffffffffffff' }) @('run_volume_type')
+    Test-V 'run profile: a file mount of the wrong type is refused' (New-Fx { param($f) ($f.Mounts | Where-Object { $_.Destination -ceq '/run/config/run-config.json' })['Type'] = 'volume' }) @('mount_type')
+    Test-V 'run profile: a missing mount is refused' (New-Fx { param($f) $f.Mounts = @($f.Mounts | Where-Object { $_.Destination -cne '/run/config/audit-config.json' }) }) @('mount_missing')
+    Test-V 'run profile: a duplicate mount is refused' (New-Fx { param($f) $f.Mounts += $f.Mounts[0].Clone() }) @('mount_duplicate')
+    Test-V 'run profile: a Docker socket mount is refused' (New-Fx { param($f) $f.Mounts += @{ Type = 'bind'; Source = '/var/run/docker.sock'; Destination = '/var/run/docker.sock'; RW = $false } }) @('docker_socket', 'mount_not_allowed')
+
+    # image, labels, tmpfs
+    Test-V 'run profile: another Image ID is refused' (New-Fx { param($f) $f.Image = 'sha256:' + ('b' * 64) }) @('image_id')
+    Test-V 'run profile: a repository digest or a tag is not accepted in place of the Image ID' (New-Fx { param($f) $f.Image = 'phoenix/discovery-runtime@sha256:' + ('a' * 64) }) @('image_id')
+    foreach ($badId in 'phoenix/discovery-runtime:m4', ('sha256:' + ('A' * 64)), ('sha256:' + ('0' * 64)), 'sha256:abc', '') {
+        $e2 = New-RunExpectation -ImageId $badId -RunId $RID
+        $v = Get-V (New-Fx) $e2
+        Test-Case "run profile: an invalid expected Image ID '$badId' is reported and nothing passes" ($v -contains 'expectation_image_id_invalid' -and $v -contains 'image_id')
+    }
+    $e3 = New-RunExpectation -ImageId $IMG -RunId 'not-a-run-id'
+    Test-Case 'run profile: an invalid expected Run id is reported' ((Get-V (New-Fx) $e3) -contains 'expectation_run_id_invalid')
+    Test-V 'run profile: a missing runtime label is refused' (New-Fx { param($f) $f.Config.Labels.Remove('phoenix.discovery.role') }) @('label')
+    Test-V 'run profile: a Run id label that is not the expected Run (the container is not trusted for its own expectation) is refused' (New-Fx { param($f) $f.Config.Labels['phoenix.discovery.run-id'] = 'run-20261128T010203Z-ffffffffffff' }) @('label')
+    Test-V 'run profile: a missing tmpfs is refused' (New-Fx { param($f) $f.HostConfig.Tmpfs = $null }) @('tmpfs')
+    Test-V 'run profile: a tmpfs on another path is refused' (New-Fx { param($f) $f.HostConfig.Tmpfs = @{ '/var' = 'rw,size=64m' } }) @('tmpfs')
+
+    # environment: names only, values never reported
+    Test-V 'run profile: an unexpected variable NAME is refused' (New-Fx { param($f) $f.Config.Env += 'LEAK_NAME_Q=S3CR3T-VALUE-xyz' }) @('env_name_unexpected')
+    Test-V 'run profile: a missing required variable name is refused' (New-Fx { param($f) $f.Config.Env = @($f.Config.Env | Where-Object { $_ -notlike 'PHOENIX_LEASE_NONCE=*' }) }) @('env_name_missing')
+    Test-V 'run profile: a repeated variable name is refused' (New-Fx { param($f) $f.Config.Env += 'PATH=other' }) @('env_name_duplicate')
+    Test-V 'run profile: a variable VALUE is never judged (names only; env_values_not_inspected stays a residual risk)' (New-Fx { param($f) $f.Config.Env = @($f.Config.Env | ForEach-Object { $_ -replace '=.*$', '=anything at all' }) }) @()
+    $leak = New-Fx { param($f) $f.Config.Env += 'LEAK_NAME_Q=S3CR3T-VALUE-xyz'; $f.Config.Env += 'PHOENIX_LEASE_NONCE=S3CR3T-NONCE-xyz' }
+    $out = (ConvertTo-Json -InputObject (Test-RuntimeRights -ProbeJson $leak -Profile run -RunExpect $exp) -Depth 12) + ((Get-V $leak) -join ',')
+    Test-Case 'run profile: no variable value and no unexpected variable name appears in the check results' (-not $out.Contains('S3CR3T') -and -not $out.Contains('LEAK_NAME_Q') -and -not $out.Contains('synthetic-value'))
+
+    # the existing rights are still enforced in the run profile, and a blind check is visible
+    Test-V 'run profile: root, a second network and no limits are still refused' (New-Fx { param($f) $f.Config.User = 'root'; $f.HostConfig.Memory = 0; $f.NetworkSettings.Networks['project-phoenix_legacy-api'] = @{} }) @('network', 'user', 'memory_limit')
+    $nullExp = $null; $threw = $false; try { Test-RuntimeRights -ProbeJson $fx -Profile run -RunExpect $nullExp | Out-Null } catch { $threw = $true }
+    Test-Case 'run profile: a run-profile check without an expectation is refused, never defaulted from the container' $threw
+    $nonc = (Test-RuntimeRights -ProbeJson (Get-RunNonCompliantFixture -ImageId $IMG -RunId $RID) -Profile run -RunExpect $exp)
+    Test-Case 'run profile: the non-compliant definition fails D1, D2 and D3, while both controls still PASS' (@($nonc | Where-Object { $_['id'] -in 'D1', 'D2', 'D3' -and $_['status'] -eq 'FAIL' }).Count -eq 3 -and @($nonc | Where-Object { $_['control'] -and $_['status'] -eq 'PASS' }).Count -eq 2)
+    $nc = Get-V (Get-RunNonCompliantFixture -ImageId $IMG -RunId $RID)
+    Test-Case 'run profile: the negative fixture is reported for every property of its expected list' (@(Get-RunNonCompliantExpected | Where-Object { $nc -notcontains $_ }).Count -eq 0) ($nc -join ',')
+    $absent = (Test-RuntimeRights -ProbeJson $null -Profile run -RunExpect $exp)
+    Test-Case 'run profile: a container that cannot be inspected fails D1' ($absent[0]['id'] -ceq 'D1' -and $absent[0]['status'] -eq 'FAIL')
+
+    # ---------------------------------------------------------------- formal evidence of the record (task 4.16)
+    # The record fixture is written by hand in the record schema (control, group, id, name, observed, status); no function of the module builds it.
+    function New-Ck { param([string]$G, [string]$Id, [string]$S = 'PASS', $Obs = $null, [bool]$Ctl = $false) [ordered]@{ control = $Ctl; group = $G; id = $Id; name = "synthetic $Id"; observed = $Obs; status = $S } }
+    function New-Ev { [ordered]@{ composeFiles = @([ordered]@{ role = 'base'; sha256 = ('1' * 64) }, [ordered]@{ role = 'override'; sha256 = ('2' * 64) }); dockerVersion = '29.1.3'; runtimeImageId = $IMG; scriptSha256 = ('3' * 64) } }
+    function New-FormalRec {
+        param([scriptblock]$Mutate)
+        $checks = @((New-Ck A 'A1'), (New-Ck B 'B1'), (New-Ck C 'C1'), (New-Ck D 'D1'), (New-Ck D 'D2'), (New-Ck D 'D3' -Obs ([ordered]@{ actualImageId = $IMG; expectedImageId = $IMG })),
+            (New-Ck D 'D-C1' -Ctl $true), (New-Ck D 'D-C2' -Ctl $true))
+        foreach ($f in 'F-udp', 'F-icmp', 'F-ipv6', 'F-other-hosts', 'F-symlink', 'F-hardlink', 'F-proxy-outbound') { $checks += New-Ck F $f 'NOT MEASURED' ([ordered]@{ assumedBlocked = $false }) }
+        $r = @{ kind = 'lab-isolation'; mode = 'Applied'; profile = 'run'; formal = $true; measuredAt = '2026-11-28T10:00:00.000+09:00'; schemaVersion = [long]1; statement = 's'; evidence = (New-Ev); checks = $checks }
+        if ($Mutate) { & $Mutate $r }
+        $r
+    }
+    function Test-Rec { param([string]$Name, [scriptblock]$Mutate, [string]$Problem, [switch]$Require) $p = [string[]](Test-IsolationRecord -Record (New-FormalRec $Mutate) -RequireFormal:$Require); Test-Case $Name (($Problem -eq '' -and $p.Count -eq 0) -or ($Problem -ne '' -and $p -contains $Problem)) "problems=$($p -join ',')" }
+    $ev = New-IsolationEvidence -DockerVersion '29.1.3' -RuntimeImageId $IMG -ComposeBaseSha256 ('1' * 64) -ComposeOverrideSha256 ('2' * 64) -ScriptSha256 ('3' * 64)
+    Test-Case 'formal: New-IsolationEvidence builds exactly the hand-written evidence (canonical JSON equal)' ((ConvertTo-CanonicalJson -Value $ev) -ceq (ConvertTo-CanonicalJson -Value (New-Ev)))
+    Test-Rec 'formal: a complete record with its evidence passes the record format check' $null ''
+    $rec0 = New-FormalRec
+    Test-Case 'formal: the evidence keeps the Image ID (sha256:...) apart from a repository digest and never uses a tag' ($rec0.evidence.runtimeImageId -cmatch '\Asha256:[0-9a-f]{64}\z' -and -not $rec0.evidence.Contains('repoDigest'))
+    Test-Rec 'formal: an optional repository digest is accepted as its own field' { param($r) $r.evidence['repoDigest'] = 'phoenix/discovery-runtime@sha256:' + ('4' * 64) } ''
+    Test-Rec 'formal: a repository digest in the place of the Image ID is refused' { param($r) $r.evidence['runtimeImageId'] = 'phoenix/discovery-runtime@sha256:' + ('4' * 64) } 'evidence:runtime_image_id'
+    Test-Rec 'formal: a tag in the place of the Image ID is refused' { param($r) $r.evidence['runtimeImageId'] = 'phoenix/discovery-runtime:m4' } 'evidence:runtime_image_id'
+    Test-Rec 'formal: an Image ID that differs from the one the D3 check expected is refused' { param($r) $r.evidence['runtimeImageId'] = 'sha256:' + ('9' * 64) } 'evidence_image_mismatch'
+    Test-Rec 'formal: missing evidence is refused' { param($r) $r.Remove('evidence') } 'evidence:evidence_missing'
+    foreach ($k in 'dockerVersion', 'runtimeImageId', 'scriptSha256', 'composeFiles') {
+        $kc = $k
+        Test-Rec "formal: evidence without $k is refused" { param($r) $r.evidence.Remove($kc) } $(switch ($kc) { 'dockerVersion' { 'evidence:docker_version' } 'runtimeImageId' { 'evidence:runtime_image_id' } 'scriptSha256' { 'evidence:script_sha256' } default { 'evidence:compose_roles' } })
+    }
+    Test-Rec 'formal: only one compose file is refused (base and override are both required)' { param($r) $r.evidence['composeFiles'] = @($r.evidence['composeFiles'][0]) } 'evidence:compose_roles'
+    Test-Rec 'formal: a compose hash of zeros or an upper-case hash is refused' { param($r) $r.evidence['composeFiles'][0]['sha256'] = '0' * 64 } 'evidence:compose_sha256'
+    Test-Rec 'formal: an unknown evidence key is refused' { param($r) $r.evidence['extra'] = 'x' } 'evidence:evidence_unknown_key'
+    Test-Rec 'formal: an invalid Docker version is refused' { param($r) $r.evidence['dockerVersion'] = 'latest' } 'evidence:docker_version'
+    Test-Rec 'formal: a missing or malformed measuredAt is refused' { param($r) $r['measuredAt'] = '2026-11-28' } 'measured_at'
+    Test-Rec 'formal: the probe profile can never be the formal record (the early run of 2.19 is not this record)' { param($r) $r['profile'] = 'probe' } 'formal_profile'
+    Test-Rec 'formal: a restoration record cannot be the formal record' { param($r) $r['mode'] = 'Restored' } 'formal_mode'
+    Test-Rec 'formal: a record without a group D check set is refused' { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['group'] -cne 'D' }) } 'formal_group_missing:D'
+    Test-Rec 'formal: a record without the control D-C2 is refused' { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['id'] -cne 'D-C2' }) } 'formal_check_missing:D-C2'
+    Test-Rec 'formal: a record without a group A check is refused' { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['group'] -cne 'A' }) } 'formal_group_missing:A'
+    Test-Rec 'formal: the key formal must be the boolean true' { param($r) $r['formal'] = 'yes' } 'formal_invalid'
+    $thrown = $false; try { New-IsolationEvidence -DockerVersion '' -RuntimeImageId 'x' -ComposeBaseSha256 '' -ComposeOverrideSha256 '' -ScriptSha256 '' | Out-Null } catch { $thrown = $_.Exception.Message -like 'evidence invalid:*' }
+    Test-Case 'formal: New-IsolationEvidence refuses incomplete values with codes only' $thrown
+    $legacyRec = @{ kind = 'lab-isolation'; mode = 'Applied'; schemaVersion = [long]1; checks = (Get-NotMeasuredChecks) }
+    Test-Case 'compatibility: a record without the key formal (the early run, the probe runs) is judged exactly as before and needs no evidence' ((Test-IsolationRecord -Record $legacyRec).Count -eq 0)
+    Test-Rec 'formal: a duplicated required check is refused (never counted as one success)' { param($r) $r['checks'] += (New-Ck D 'D3' -Obs ([ordered]@{ expectedImageId = $IMG })) } 'formal_check_duplicate:D3'
+    Test-Rec 'formal: a required check with NOT MEASURED is refused' { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'D2' })['status'] = 'NOT MEASURED' } 'formal_check_status:D2'
+    Test-Rec 'formal: a control check that is not marked as a control is refused' { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'D-C1' })['control'] = $false } 'formal_check_control:D-C1'
+    Test-Rec 'formal: an unknown status of a required check is refused' { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'D1' })['status'] = 'OK' } 'status:D1'
+
+    # -RequireFormal: the caller demands the formal record, independent of the record's own flag (downgrade protection)
+    Test-Rec 'RequireFormal: a complete formal record passes' $null '' -Require
+    Test-Case 'RequireFormal: the legacy record (no key formal) is refused' ((Test-IsolationRecord -Record $legacyRec -RequireFormal) -contains 'formal_required')
+    Test-Rec 'RequireFormal: removing the key formal is refused (a downgrade)' { param($r) $r.Remove('formal') } 'formal_required' -Require
+    Test-Rec 'RequireFormal: formal = false is refused' { param($r) $r['formal'] = $false } 'formal_required' -Require
+    foreach ($bad in @('true', 1, 'yes', $null)) {
+        $bc = $bad
+        Test-Rec "RequireFormal: formal of type $(if ($null -eq $bc) { 'null' } else { $bc.GetType().Name }) ('$bc') is refused, never converted to a boolean" { param($r) $r['formal'] = $bc } 'formal_invalid' -Require
+    }
+    Test-Rec 'RequireFormal: removing the key formal and the evidence is refused' { param($r) $r.Remove('formal'); $r.Remove('evidence') } 'formal_required' -Require
+    Test-Rec 'RequireFormal: a missing required item is refused (no evidence)' { param($r) $r.Remove('evidence') } 'evidence:evidence_missing' -Require
+    Test-Rec 'RequireFormal: an Image ID that differs from the D3 expectation is refused' { param($r) $r.evidence['runtimeImageId'] = 'sha256:' + ('9' * 64) } 'evidence_image_mismatch' -Require
+    Test-Rec 'RequireFormal: a missing required check is refused' { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['id'] -cne 'D3' }) } 'formal_check_missing:D3' -Require
+    Test-Rec 'without RequireFormal: formal = false is still refused as formal_invalid (only the absence of the key is the legacy form)' { param($r) $r['formal'] = $false } 'formal_invalid'
+    $recJson = ConvertFrom-JsonStrict -Text (ConvertTo-CanonicalJson -Value (New-FormalRec))
+    Test-Case 'RequireFormal: the formal record read back from canonical JSON passes (the boolean survives the round trip)' ((Test-IsolationRecord -Record $recJson -RequireFormal).Count -eq 0) ((Test-IsolationRecord -Record $recJson -RequireFormal) -join ',')
+
     $m = Compare-Members -Actual @('a', 'b') -Expected @('a')
     Test-Case 'A member comparison reports an extra member and a missing one' (-not $m.Equal -and ($m.Extra -contains 'b') -and -not (Compare-Members -Actual @('a') -Expected @('a', 'c')).Equal)
     $nm = Get-NotMeasuredChecks

@@ -183,7 +183,12 @@ function Get-NonCompliantFixture {
 function Get-NonCompliantExpected { @('network', 'user', 'privileged', 'cap_drop', 'cap_add', 'docker_socket', 'mount_not_allowed', 'published_port', 'memory_limit', 'cpu_limit', 'pids_limit', 'read_only_root', 'no_new_privileges') }
 
 function Test-RuntimeRights {
-    param($ProbeJson, $Fixture = (Get-NonCompliantFixture), [string[]]$FixtureExpected = (Get-NonCompliantExpected))
+    # -Profile probe (default): the toolchain probe, unchanged. -Profile run (task 4.15/4.16, M4-1C1b): the real runtime container; -RunExpect
+    # (New-RunExpectation) is the expectation, built OUTSIDE the inspected container (the Image ID and Run id of the gate, the mount table of the Launcher).
+    param($ProbeJson, $Fixture = $null, [string[]]$FixtureExpected = $null, [ValidateSet('probe', 'run')][string]$Profile = 'probe', $RunExpect = $null)
+    if ($Profile -eq 'run') { return , (Test-RunProfileRights -Inspect $ProbeJson -RunExpect $RunExpect) }
+    if ($null -eq $Fixture) { $Fixture = Get-NonCompliantFixture }
+    if ($null -eq $FixtureExpected) { $FixtureExpected = Get-NonCompliantExpected }
     $c = [System.Collections.Generic.List[object]]::new()
     if ($null -eq $ProbeJson) { $c.Add((New-Check D 'D1' 'runtime-equivalent probe definition passes the rights check' 'FAIL' ([ordered]@{ reason = 'probe not inspectable' }))) }
     else {
@@ -196,6 +201,177 @@ function Test-RuntimeRights {
     $missing = @($FixtureExpected | Where-Object { $fv -notcontains $_ })
     $c.Add((New-Bool D 'D-C1' 'control: the same check reports every property of the deliberately non-compliant fixture (root user, extra network, Docker socket, published port, no limits, ...)' ($missing.Count -eq 0) ([ordered]@{ notReported = $missing; reported = $fv }) -Control))
     , $c.ToArray()
+}
+
+# ------------------------------------------------------------------------------------------------ group D, profile `run` (R18.26)
+# The expectation of the real runtime container. It comes from OUTSIDE the container under test: the Image ID and Run id of the gate, and the mount
+# table of the Launcher (Get-ExpectedMountTargets -Profile run, which a test compares with EXPECTED_RUN_MOUNT_DESTINATIONS of attestation.ts).
+# Names of environment variables only: no value is read, compared, or written (residual risk env_values_not_inspected stays).
+# NOT measured by this check (residual risks stay unresolved): the source kind of a bind mount, the binding of the container to the Run beyond the
+# labels and the volume name, and the state before the start (the inspected container may differ from the one that ran).
+$script:RunEnvRequired = @('HOME', 'PHOENIX_LEASE_D_MS', 'PHOENIX_LEASE_NONCE', 'PHOENIX_RUN_ID')
+$script:RunEnvOptional = @('HOSTNAME', 'NODE_ENV', 'NODE_VERSION', 'NPM_CONFIG_UPDATE_NOTIFIER', 'PATH')
+$script:ImageIdPattern = '\Asha256:[0-9a-f]{64}\z'
+$script:RunVolumeTarget = '/run/out'
+
+function Get-RunEnvNames { [pscustomobject]@{ Required = @($script:RunEnvRequired); Optional = @($script:RunEnvOptional) } }
+
+function New-RunExpectation {
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$ImageId, [Parameter(Mandatory)][AllowEmptyString()][string]$RunId, [string[]]$MountTargets = (Get-ExpectedMountTargets -Profile run))
+    [pscustomobject]@{ ImageId = $ImageId; RunId = $RunId; MountTargets = @($MountTargets) }
+}
+
+function Get-Member2 { param($Obj, [string]$Key) if ($Obj -is [System.Collections.IDictionary] -and $Obj.Contains($Key)) { $Obj[$Key] } else { $null } }
+
+function Get-RunProfileViolations {
+    param([Parameter(Mandatory)]$C, [Parameter(Mandatory)][string]$Network, [Parameter(Mandatory)]$RunExpect)
+    $v = [System.Collections.Generic.List[string]]::new()
+    $add = { param($code) if (-not $v.Contains($code)) { $v.Add($code) } }
+    $okImage = $RunExpect.ImageId -is [string] -and $RunExpect.ImageId -cmatch $script:ImageIdPattern -and $RunExpect.ImageId -cne ('sha256:' + ('0' * 64))
+    if (-not $okImage) { & $add 'expectation_image_id_invalid' }
+    if ($RunExpect.RunId -isnot [string] -or $RunExpect.RunId -cnotmatch '\Arun-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\z') { & $add 'expectation_run_id_invalid' }
+    $targets = @($RunExpect.MountTargets)
+    # a tmpfs listed among the mounts is judged through HostConfig.Tmpfs (below), not as a mount
+    $all = @(Get-Member2 $C 'Mounts')
+    $real = @($all | Where-Object { $null -ne $_ -and -not ((Get-Member2 $_ 'Type') -ceq 'tmpfs' -and (Get-Member2 $_ 'Destination') -ceq '/tmp') })
+    $c2 = [ordered]@{}; foreach ($k in $C.Keys) { $c2[$k] = $C[$k] }; $c2['Mounts'] = $real
+    foreach ($b in (Get-RuntimeRightsViolations -C $c2 -Network $Network -AllowedMountTargets $targets)) { & $add $b }
+    $dests = @($real | ForEach-Object { [string](Get-Member2 $_ 'Destination') })
+    if (@($dests | Group-Object | Where-Object { $_.Count -gt 1 }).Count -gt 0) { & $add 'mount_duplicate' }
+    if (@($targets | Where-Object { $dests -cnotcontains $_ }).Count -gt 0) { & $add 'mount_missing' }
+    foreach ($m in $real) {
+        $d = [string](Get-Member2 $m 'Destination'); $t = [string](Get-Member2 $m 'Type'); $rw = Get-Member2 $m 'RW'
+        if ($d -ceq $script:RunVolumeTarget) {
+            # the Run_Volume: a named volume of this Run, and the only writable mount
+            if ($t -cne 'volume' -or [string](Get-Member2 $m 'Name') -cne "phoenix-run-$($RunExpect.RunId)") { & $add 'run_volume_type' }
+            if ($rw -ne $true) { & $add 'run_volume_not_rw' }
+        } else {
+            if ($targets -ccontains $d -and $t -cne 'bind') { & $add 'mount_type' }
+            if ($rw -ne $false) { & $add 'mount_rw_not_allowed' }
+        }
+    }
+    if ($okImage -and [string](Get-Member2 $C 'Image') -cne $RunExpect.ImageId) { & $add 'image_id' }
+    elseif (-not $okImage) { & $add 'image_id' }
+    $cfg = Get-Member2 $C 'Config'
+    $lab = Get-Member2 $cfg 'Labels'
+    $wantLabels = [ordered]@{ 'phoenix.discovery.role' = 'runtime'; 'phoenix.discovery.run-id' = $RunExpect.RunId; 'phoenix.discovery.start' = 'run' }
+    foreach ($k in $wantLabels.Keys) { if ([string](Get-Member2 $lab $k) -cne [string]$wantLabels[$k]) { & $add 'label'; break } }
+    # environment: NAMES only; the part after the first = is never kept
+    $names = @(@(Get-Member2 $cfg 'Env') | Where-Object { $null -ne $_ } | ForEach-Object { $s = [string]$_; $i = $s.IndexOf('='); if ($i -ge 0) { $s.Substring(0, $i) } else { $s } })
+    if (@($names | Where-Object { ($script:RunEnvRequired + $script:RunEnvOptional) -cnotcontains $_ }).Count -gt 0) { & $add 'env_name_unexpected' }
+    if (@($script:RunEnvRequired | Where-Object { $names -cnotcontains $_ }).Count -gt 0) { & $add 'env_name_missing' }
+    if (@($names | Group-Object | Where-Object { $_.Count -gt 1 }).Count -gt 0) { & $add 'env_name_duplicate' }
+    $tm = Get-Member2 (Get-Member2 $C 'HostConfig') 'Tmpfs'
+    if ($null -eq $tm -or @($tm.Keys).Count -ne 1 -or @($tm.Keys)[0] -cne '/tmp' -or [string]$tm['/tmp'] -cnotmatch 'size=[0-9]+[kKmMgG]') { & $add 'tmpfs' }
+    , $v.ToArray()
+}
+
+# A compliant run-profile definition (synthetic; the shape of docker inspect). Used by the controls and by the tests.
+function Get-RunCompliantFixture {
+    param([Parameter(Mandatory)][string]$ImageId, [Parameter(Mandatory)][string]$RunId, [string[]]$Targets = (Get-ExpectedMountTargets -Profile run))
+    $mounts = [System.Collections.Generic.List[object]]::new(); $i = 0
+    foreach ($t in $Targets) {
+        $i++
+        if ($t -ceq $script:RunVolumeTarget) { $mounts.Add(@{ Type = 'volume'; Name = "phoenix-run-$RunId"; Source = "/var/lib/docker/volumes/phoenix-run-$RunId/_data"; Destination = $t; RW = $true }) }
+        else { $mounts.Add(@{ Type = 'bind'; Source = "/host/synthetic/$i"; Destination = $t; RW = $false }) }
+    }
+    $envList = @($script:RunEnvRequired + $script:RunEnvOptional | ForEach-Object { "$_=synthetic-value" })
+    @{
+        Image = $ImageId
+        Config = @{ User = '10001:10001'; Env = $envList; Labels = @{ 'phoenix.discovery.role' = 'runtime'; 'phoenix.discovery.run-id' = $RunId; 'phoenix.discovery.start' = 'run' } }
+        HostConfig = @{ NetworkMode = $script:Lab; Privileged = $false; CapDrop = @('ALL'); CapAdd = $null; PortBindings = @{}; PublishAllPorts = $false
+            Memory = 1073741824; NanoCpus = 1000000000; PidsLimit = 256; ReadonlyRootfs = $true; SecurityOpt = @('no-new-privileges:true'); Tmpfs = @{ '/tmp' = 'rw,size=64m' } }
+        Mounts = $mounts.ToArray()
+        NetworkSettings = @{ Networks = @{ $script:Lab = @{} } }
+    }
+}
+
+# The negative fixture of the run profile: every new property is violated at once. The same check function must report each of them.
+function Get-RunNonCompliantFixture {
+    param([Parameter(Mandatory)][string]$ImageId, [Parameter(Mandatory)][string]$RunId)
+    $f = Get-RunCompliantFixture -ImageId $ImageId -RunId $RunId
+    $m = @($f.Mounts | Where-Object { $_.Destination -cne '/run/lease' -and $_.Destination -cne $script:RunVolumeTarget })   # '/run/lease' missing
+    $m += $m[0].Clone()                                                                                                      # a duplicate
+    $m += @{ Type = 'bind'; Source = '/host/synthetic/extra'; Destination = '/extra'; RW = $true }                           # an extra, writable mount
+    $m += @{ Type = 'bind'; Source = '/var/run/docker.sock'; Destination = '/var/run/docker.sock'; RW = $false }
+    $m += @{ Type = 'bind'; Source = '/host/synthetic/out'; Destination = $script:RunVolumeTarget; RW = $false }              # the Run_Volume as a read-only bind
+    $m[1]['Type'] = 'volume'                                                                                                 # a file mount of the wrong type
+    $f.Mounts = $m
+    $f.Image = 'sha256:' + ('1' * 64)
+    $f.Config.Labels = @{ 'phoenix.discovery.role' = 'other' }
+    $f.Config.User = 'root'
+    $f.Config.Env = @($f.Config.Env | Where-Object { $_ -notlike 'PHOENIX_RUN_ID=*' }) + 'SYNTHETIC_EXTRA_NAME=synthetic-secret-value'
+    $f.HostConfig.Tmpfs = @{ '/var' = 'rw' }
+    $f.HostConfig.Privileged = $true; $f.HostConfig.CapDrop = @(); $f.HostConfig.CapAdd = @('NET_ADMIN')
+    $f.HostConfig.PortBindings = @{ '8080/tcp' = @(@{ HostIp = '0.0.0.0'; HostPort = '8080' }) }
+    $f.HostConfig.Memory = 0; $f.HostConfig.NanoCpus = 0; $f.HostConfig.PidsLimit = $null; $f.HostConfig.ReadonlyRootfs = $false; $f.HostConfig.SecurityOpt = @(); $f.HostConfig.NetworkMode = 'bridge'
+    $f.NetworkSettings.Networks = @{ $script:Lab = @{}; 'project-phoenix_legacy-api' = @{} }
+    $f
+}
+function Get-RunNonCompliantExpected {
+    @('network', 'user', 'privileged', 'cap_drop', 'cap_add', 'docker_socket', 'mount_not_allowed', 'published_port', 'memory_limit', 'cpu_limit', 'pids_limit', 'read_only_root', 'no_new_privileges',
+        'mount_missing', 'mount_duplicate', 'mount_rw_not_allowed', 'mount_type', 'run_volume_type', 'run_volume_not_rw', 'image_id', 'label', 'env_name_unexpected', 'env_name_missing', 'tmpfs')
+}
+
+function Test-RunProfileRights {
+    param($Inspect, $RunExpect)
+    $c = [System.Collections.Generic.List[object]]::new()
+    if ($null -eq $RunExpect) { throw 'the run profile needs an expectation (New-RunExpectation)' }
+    if ($null -eq $Inspect) {
+        $c.Add((New-Check D 'D1' 'runtime container (run profile) passes the rights check' 'FAIL' ([ordered]@{ reason = 'container not inspectable' })))
+    } else {
+        $viol = Get-RunProfileViolations -C $Inspect -Network $script:Lab -RunExpect $RunExpect
+        $c.Add((New-Bool D 'D1' 'runtime container (run profile): lab network only, non-root, not privileged, all capabilities dropped, exactly the mount table (no missing, extra or duplicate mount), the Run_Volume of this Run as named volume, labels, environment names, tmpfs, no Docker socket, no published port, limits, read-only root, no-new-privileges' ($viol.Count -eq 0) ([ordered]@{ violations = $viol })))
+        $rwDest = @(@($Inspect['Mounts']) | Where-Object { $null -ne $_ -and (Get-Member2 $_ 'RW') -ne $false -and -not ((Get-Member2 $_ 'Type') -ceq 'tmpfs') } | ForEach-Object { [string](Get-Member2 $_ 'Destination') })
+        $c.Add((New-Bool D 'D2' 'the Run_Volume (/run/out) is the only writable mount; every other mount is read-only' ($rwDest.Count -eq 1 -and $rwDest[0] -ceq $script:RunVolumeTarget) ([ordered]@{ writable = $rwDest })))
+        $actual = [string](Get-Member2 $Inspect 'Image')
+        $c.Add((New-Bool D 'D3' 'the container image is exactly the expected Image ID (an Image ID, never a repository digest or a tag)' ($actual -cmatch $script:ImageIdPattern -and $actual -ceq $RunExpect.ImageId) ([ordered]@{ expectedImageId = $RunExpect.ImageId; actualImageId = $actual })))
+    }
+    $ctlImage = if ($RunExpect.ImageId -is [string] -and $RunExpect.ImageId -cmatch $script:ImageIdPattern) { $RunExpect.ImageId } else { 'sha256:' + ('2' * 64) }
+    $ctlRun = if ($RunExpect.RunId -is [string] -and $RunExpect.RunId -cmatch '\Arun-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{12}\z') { $RunExpect.RunId } else { 'run-20260101T000000Z-000000000000' }
+    $ctlExp = New-RunExpectation -ImageId $ctlImage -RunId $ctlRun -MountTargets $RunExpect.MountTargets
+    $fv = Get-RunProfileViolations -C (Get-RunNonCompliantFixture -ImageId $ctlImage -RunId $ctlRun) -Network $script:Lab -RunExpect $ctlExp
+    $missing = @(Get-RunNonCompliantExpected | Where-Object { $fv -notcontains $_ })
+    $c.Add((New-Bool D 'D-C1' 'control: the same check reports every property of the deliberately non-compliant run-profile fixture' ($missing.Count -eq 0) ([ordered]@{ notReported = $missing; reported = $fv }) -Control))
+    $gv = Get-RunProfileViolations -C (Get-RunCompliantFixture -ImageId $ctlImage -RunId $ctlRun -Targets $RunExpect.MountTargets) -Network $script:Lab -RunExpect $ctlExp
+    $c.Add((New-Bool D 'D-C2' 'control: the same check accepts a compliant run-profile definition with the writable Run_Volume (the check is not blind in the other direction)' ($gv.Count -eq 0) ([ordered]@{ violations = $gv }) -Control))
+    , $c.ToArray()
+}
+
+# ------------------------------------------------------------------------------------------------ formal evidence of the record (task 4.16)
+# A record that claims to be the formal measurement ('formal' = true) must carry its evidence: the Docker version, the Image ID of the runtime image
+# (an Image ID, kept apart from an optional repository digest), the SHA-256 of both compose files and of the script. A missing item is a format problem,
+# never a pass. A record without 'formal' (the early run of 2.19 and the probe-profile runs) is judged as before.
+function Test-FormalEvidence {
+    param($Evidence)
+    $p = [System.Collections.Generic.List[string]]::new()
+    if ($Evidence -isnot [System.Collections.IDictionary]) { $p.Add('evidence_missing'); return , $p.ToArray() }
+    $allowed = @('composeFiles', 'dockerVersion', 'repoDigest', 'runtimeImageId', 'scriptSha256')
+    foreach ($k in $Evidence.Keys) { if ($allowed -cnotcontains [string]$k) { $p.Add('evidence_unknown_key') } }
+    $dv = Get-Member2 $Evidence 'dockerVersion'
+    if ($dv -isnot [string] -or $dv -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+([-+.][0-9A-Za-z.+-]+)?\z') { $p.Add('docker_version') }
+    $id = Get-Member2 $Evidence 'runtimeImageId'
+    if ($id -isnot [string] -or $id -cnotmatch $script:ImageIdPattern -or $id -ceq ('sha256:' + ('0' * 64))) { $p.Add('runtime_image_id') }
+    if ($Evidence.Contains('repoDigest')) {
+        $rd = $Evidence['repoDigest']
+        if ($rd -isnot [string] -or $rd -cnotmatch '\A[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}\z') { $p.Add('repo_digest') }
+    }
+    $ss = Get-Member2 $Evidence 'scriptSha256'
+    if ($ss -isnot [string] -or $ss -cnotmatch '\A[0-9a-f]{64}\z' -or $ss -ceq ('0' * 64)) { $p.Add('script_sha256') }
+    $cf = @(Get-Member2 $Evidence 'composeFiles')
+    $roles = @($cf | ForEach-Object { [string](Get-Member2 $_ 'role') } | Sort-Object)
+    if (($roles -join ',') -cne 'base,override') { $p.Add('compose_roles') }
+    foreach ($f in $cf) { $h = Get-Member2 $f 'sha256'; if ($h -isnot [string] -or $h -cnotmatch '\A[0-9a-f]{64}\z' -or $h -ceq ('0' * 64)) { $p.Add('compose_sha256') } }
+    , @($p | Select-Object -Unique)
+}
+
+function New-IsolationEvidence {
+    param([string]$DockerVersion, [string]$RuntimeImageId, [string]$ComposeBaseSha256, [string]$ComposeOverrideSha256, [string]$ScriptSha256, [string]$RepoDigest)
+    $e = [ordered]@{ composeFiles = @([ordered]@{ role = 'base'; sha256 = $ComposeBaseSha256 }, [ordered]@{ role = 'override'; sha256 = $ComposeOverrideSha256 }); dockerVersion = $DockerVersion; runtimeImageId = $RuntimeImageId; scriptSha256 = $ScriptSha256 }
+    if ($RepoDigest) { $e['repoDigest'] = $RepoDigest }
+    $bad = Test-FormalEvidence -Evidence $e
+    if ($bad.Count -gt 0) { throw "evidence invalid: $($bad -join ',')" }
+    $e
 }
 
 # ------------------------------------------------------------------------------------------------ probes (traffic)
@@ -345,7 +521,8 @@ function Invoke-OwnProbe {
 
 # ------------------------------------------------------------------------------------------------ the record
 function Test-IsolationRecord {
-    param([Parameter(Mandatory)]$Record)
+    # -RequireFormal: the caller demands the formal record of task 4.16, whatever the record says about itself (no downgrade by removing the flag).
+    param([Parameter(Mandatory)]$Record, [switch]$RequireFormal)
     $p = [System.Collections.Generic.List[string]]::new()
     foreach ($c in @($Record['checks'])) {
         if ($script:Statuses -cnotcontains [string]$c['status']) { $p.Add("status:$($c['id'])") }
@@ -356,6 +533,32 @@ function Test-IsolationRecord {
     $ids = @($Record['checks'] | Where-Object { $_['group'] -ceq 'F' } | ForEach-Object { $_['id'] })
     # every record of the applied state lists every unmeasured path; the restoration record (group E only) has none
     if ([string]$Record['mode'] -cne 'Restored') { foreach ($n in $script:NotMeasured) { if ($ids -cnotcontains $n.id) { $p.Add("F_missing:$($n.id)") } } }
+    # the formal record of task 4.16 (opt-in by the key `formal`; records without it are judged exactly as before)
+    $hasFormal = $Record -is [System.Collections.IDictionary] -and $Record.Contains('formal')
+    if ($RequireFormal -and (-not $hasFormal -or ($Record['formal'] -is [bool] -and $Record['formal'] -eq $false))) { $p.Add('formal_required') }
+    if ($hasFormal) {
+        if ($Record['formal'] -isnot [bool] -or $Record['formal'] -ne $true) { $p.Add('formal_invalid') }
+        else {
+            if ([string]$Record['mode'] -cne 'Applied') { $p.Add('formal_mode') }
+            if ([string](Get-Member2 $Record 'profile') -cne 'run') { $p.Add('formal_profile') }
+            if ([string](Get-Member2 $Record 'measuredAt') -cnotmatch '\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}[+-][0-9]{2}:[0-9]{2}\z') { $p.Add('measured_at') }
+            $evProblems = Test-FormalEvidence -Evidence (Get-Member2 $Record 'evidence')
+            foreach ($e in $evProblems) { $p.Add("evidence:$e") }
+            $groups = @($Record['checks'] | ForEach-Object { [string]$_['group'] } | Sort-Object -Unique)
+            foreach ($g in 'A', 'B', 'C', 'D', 'F') { if ($groups -cnotcontains $g) { $p.Add("formal_group_missing:$g") } }
+            foreach ($id in 'D1', 'D2', 'D3', 'D-C1', 'D-C2') {
+                $hits = @($Record['checks'] | Where-Object { $_['id'] -ceq $id })
+                if ($hits.Count -eq 0) { $p.Add("formal_check_missing:$id"); continue }
+                if ($hits.Count -gt 1) { $p.Add("formal_check_duplicate:$id"); continue }
+                # a required check is measured: PASS or FAIL only (a FAIL is a valid record of a failed measurement, never a success)
+                if (@('PASS', 'FAIL') -cnotcontains [string]$hits[0]['status']) { $p.Add("formal_check_status:$id") }
+                if (($id -like 'D-C*') -ne ($hits[0]['control'] -is [bool] -and $hits[0]['control'])) { $p.Add("formal_check_control:$id") }
+            }
+            $d3 = @($Record['checks'] | Where-Object { $_['id'] -ceq 'D3' })
+            $ev = Get-Member2 $Record 'evidence'
+            if ($d3.Count -eq 1 -and $ev -is [System.Collections.IDictionary] -and [string](Get-Member2 $d3[0]['observed'] 'expectedImageId') -cne [string](Get-Member2 $ev 'runtimeImageId')) { $p.Add('evidence_image_mismatch') }
+        }
+    }
     , $p.ToArray()
 }
 
@@ -496,4 +699,4 @@ function Invoke-LabIsolation {
     & $done $(if (@($all | Where-Object { $_['status'] -eq 'FAIL' }).Count) { 1 } else { 0 }) 'applied_checked' $all
 }
 
-Export-ModuleMember -Function Get-GatewayAssessment, Invoke-LabReevaluation, Get-LabIsolationConstants, Compare-Members, Get-LabMemberNames, Test-Topology, Get-RuntimeRightsViolations, Get-NonCompliantFixture, Get-NonCompliantExpected, Test-RuntimeRights, New-ProbeCreateArgs, New-LabPlan, New-ControlPlan, ConvertTo-TrafficChecks, Test-IsolationRecord, Get-NotMeasuredChecks, New-LabBaseline, Invoke-LabIsolation
+Export-ModuleMember -Function Get-GatewayAssessment, Invoke-LabReevaluation, Get-LabIsolationConstants, Compare-Members, Get-LabMemberNames, Test-Topology, Get-RuntimeRightsViolations, Get-NonCompliantFixture, Get-NonCompliantExpected, Test-RuntimeRights, New-ProbeCreateArgs, New-LabPlan, New-ControlPlan, ConvertTo-TrafficChecks, Test-IsolationRecord, Get-NotMeasuredChecks, New-LabBaseline, Invoke-LabIsolation, Get-RunEnvNames, New-RunExpectation, Get-RunProfileViolations, Get-RunCompliantFixture, Get-RunNonCompliantFixture, Get-RunNonCompliantExpected, Test-RunProfileRights, Test-FormalEvidence, New-IsolationEvidence
