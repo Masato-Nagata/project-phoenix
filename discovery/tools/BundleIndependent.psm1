@@ -235,4 +235,30 @@ function New-IndependentBundle {
     New-IndependentBundleDocument -Roots $l.Roots -SkippedDirectories ([string[]]$l.Skipped.ToArray()) -Files $files.ToArray()
 }
 
-Export-ModuleMember -Function Get-BundleLimits, Get-BundleDefaultRoots, Test-BundlePathText, New-IndependentBundleDocument, Read-BundleListing, Read-BundleHashList, New-IndependentBundle
+# ------------------------------------------------------------------------------------------------ M4-2A: the path to a real image
+# The two in-container commands that produce the raw lists above (a later, separately approved step runs them in a diagnostic container of the
+# exact Image ID, with working directory /app; this function only builds the argument vectors). The paths are therefore relative to /app and carry
+# no `/app/` prefix. node_modules directories are listed (type d) and pruned, never entered. The sentinel is written only after find exited with 0.
+# Only the four fixed roots reach a shell string (they are validated by Test-BundlePathText; nothing else is interpolated).
+function Get-BundleAcquisitionCommands {
+    [CmdletBinding()]
+    param([string[]]$Roots = $script:DefaultRoots)
+    foreach ($r in $Roots) { if (-not (Test-BundlePathText $r)) { throw 'bundle_path_invalid' } }
+    $rootText = ($Roots -join ' ')
+    $fmt = '%y\0%s\0%p\0'
+    [pscustomobject]@{
+        Listing = [string[]]@('sh', '-c', "find $rootText -type d -name node_modules -prune -printf '$fmt' -o -printf '$fmt' && printf 'E\0%s\0END\0' 0")
+        HashList = [string[]]@('sh', '-c', "find $rootText -type d -name node_modules -prune -o -type f -exec sha256sum -z --text -- {} + && printf 'END\0'")
+    }
+}
+# The comparison of the independent result with the hash REPORTED by the product (its own bundleSha256). The reported value is only compared; it is
+# never an input of the independent computation, and a failed independent computation is never a match.
+function Compare-IndependentBundle {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Independent, [Parameter(Mandatory)][AllowEmptyString()][string]$ReportedSha256)
+    if ($null -eq $Independent -or $null -eq $Independent.PSObject.Properties['Ok'] -or $Independent.Ok -ne $true) { return [pscustomobject]@{ Match = $false; Code = 'independent_failed' } }
+    if ($ReportedSha256 -cnotmatch '\A[0-9a-f]{64}\z') { return [pscustomobject]@{ Match = $false; Code = 'reported_invalid' } }
+    if ($Independent.Sha256 -cne $ReportedSha256) { return [pscustomobject]@{ Match = $false; Code = 'bundle_hash_mismatch' } }
+    [pscustomobject]@{ Match = $true; Code = 'match' }
+}
+Export-ModuleMember -Function Get-BundleLimits, Get-BundleDefaultRoots, Test-BundlePathText, New-IndependentBundleDocument, Read-BundleListing, Read-BundleHashList, New-IndependentBundle, Get-BundleAcquisitionCommands, Compare-IndependentBundle

@@ -562,6 +562,74 @@ function Test-IsolationRecord {
     , $p.ToArray()
 }
 
+# ------------------------------------------------------------------------------------------------ formal acceptance (task 4.16, M4-2A)
+# Two separate questions. Test-IsolationRecord -RequireFormal asks "is the record well formed?" (a FAIL of a required check is a well-formed record of a
+# failed measurement). Get-FormalAcceptance asks "may the record be accepted?": the structure must be valid AND every required measurement must have
+# passed AND the record must be bound to the exact Image ID and to the inspect result of the actual Run. Nothing is generated or completed here:
+# the checks and the evidence are supplied by the caller from real measurements. An old-format record (no key formal) is never accepted.
+$script:FormalRequiredChecks = @('D1', 'D2', 'D3', 'D-C1', 'D-C2')
+# Every check the applied-state test of R18.23 to R18.28 defines (design groups A, B, C, D). Each must be present exactly once and PASS, with two
+# exceptions that the design allows explicitly and that stay visible in the result: B10-ip may be RESIDUAL (a refusal from the gateway is reachability
+# at the IP level, never PASS), and B-C5 may be NOT MEASURED (the external-route control needs outbound traffic and its own approval; design "-ExternalControl").
+# Group F is the seven NOT MEASURED paths (the record format check requires exactly those). A missing, NOT MEASURED or FAIL required check is never accepted.
+$script:FormalRequiredAll = @('A1', 'A2', 'A3', 'A4', 'A5', 'A6-legacy-app', 'A6-legacy-db', 'A7', 'A8', 'A9', 'A-C1', 'A-C2',
+    'B-C1', 'B-C2', 'B-C3', 'B-C4', 'B-C5', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9-dns-legacy-app', 'B9-dns-legacy-db', 'B10', 'B10-ip', 'B11',
+    'C-C1', 'C-fwd-absolute-external', 'C-fwd-host-db', 'C-fwd-absolute-db', 'C-connect', 'C-host', 'D1', 'D2', 'D3', 'D-C1', 'D-C2')
+$script:FormalAllowedStatus = @{ 'B10-ip' = @('PASS', 'RESIDUAL'); 'B-C5' = @('PASS', 'NOT MEASURED') }
+
+# Builds the formal record from measured checks and evidence. It adds no check; a missing item makes the format check throw (codes only).
+function New-FormalIsolationRecord {
+    param([Parameter(Mandatory)][object[]]$Checks, [Parameter(Mandatory)]$Evidence, [string]$MeasuredAt = ([DateTimeOffset]::Now.ToString("yyyy-MM-dd'T'HH:mm:ss.fffzzz", [System.Globalization.CultureInfo]::InvariantCulture)))
+    $rec = [ordered]@{ checks = @($Checks); evidence = $Evidence; formal = $true; kind = 'lab-isolation'; measuredAt = $MeasuredAt; mode = 'Applied'; profile = 'run'; schemaVersion = [long]1
+        statement = 'Measured under the recorded conditions only. A path recorded NOT MEASURED is not assumed blocked (R18.10, R18.28).' }
+    $bad = Test-IsolationRecord -Record $rec -RequireFormal
+    if ($bad.Count -gt 0) { throw "formal record format violation: $($bad -join ',')" }
+    $rec
+}
+
+function Get-FormalAcceptance {
+    param($Record, $Inspect, $RunExpect)
+    $structure = [System.Collections.Generic.List[string]]::new()
+    $fail = [System.Collections.Generic.List[string]]::new()
+    if ($Record -isnot [System.Collections.IDictionary]) { $structure.Add('record_missing') }
+    else { foreach ($s in (Test-IsolationRecord -Record $Record -RequireFormal)) { $structure.Add($s) } }
+    if ($null -eq $RunExpect) { $fail.Add('expectation_missing') }
+    if ($null -eq $Inspect) { $fail.Add('inspect_missing') }
+    $residual = @(); $notMeasured = @()
+    if ($Record -is [System.Collections.IDictionary]) {
+        $checks = @($Record['checks'])
+        foreach ($id in $script:FormalRequiredChecks) {
+            $hit = @($checks | Where-Object { $_['id'] -ceq $id })
+            if ($hit.Count -ne 1 -or [string]$hit[0]['status'] -cne 'PASS') { $fail.Add("record_check_not_pass:$id") }
+        }
+        foreach ($id in $script:FormalRequiredAll) {
+            $hit = @($checks | Where-Object { $_['id'] -ceq $id })
+            if ($hit.Count -eq 0) { $fail.Add("required_missing:$id"); continue }
+            if ($hit.Count -gt 1) { $fail.Add("required_duplicate:$id"); continue }
+            $st = [string]$hit[0]['status']
+            $ok = if ($script:FormalAllowedStatus.ContainsKey($id)) { $script:FormalAllowedStatus[$id] -ccontains $st } else { $st -ceq 'PASS' }
+            if (-not $ok) { $fail.Add($(if ($st -ceq 'NOT MEASURED') { "required_not_measured:$id" } elseif ($st -ceq 'FAIL') { "required_failed:$id" } else { "required_status:$id" })) }
+        }
+        foreach ($x in $checks) { if ([string]$x['status'] -ceq 'FAIL') { $fail.Add("record_check_failed:$($x['id'])") } }
+        $residual = @($checks | Where-Object { $_['status'] -ceq 'RESIDUAL' } | ForEach-Object { [string]$_['id'] })
+        $notMeasured = @($checks | Where-Object { $_['status'] -ceq 'NOT MEASURED' } | ForEach-Object { [string]$_['id'] })
+        if ($null -ne $RunExpect) {
+            $evId = [string](Get-Member2 (Get-Member2 $Record 'evidence') 'runtimeImageId')
+            if ($evId -cne [string]$RunExpect.ImageId) { $fail.Add('evidence_image_not_expected') }
+            $d3 = @($checks | Where-Object { $_['id'] -ceq 'D3' })
+            if ($d3.Count -eq 1) {
+                $o = $d3[0]['observed']
+                if ([string](Get-Member2 $o 'expectedImageId') -cne [string]$RunExpect.ImageId -or [string](Get-Member2 $o 'actualImageId') -cne [string]$RunExpect.ImageId) { $fail.Add('d3_image_not_expected') }
+            }
+        }
+    }
+    # the record's own D results are not trusted: they are re-derived from the inspect result of the actual Run against the expectation of the gate
+    if ($null -ne $RunExpect -and $null -ne $Inspect) {
+        foreach ($x in (Test-RunProfileRights -Inspect $Inspect -RunExpect $RunExpect)) { if ([string]$x['status'] -cne 'PASS') { $fail.Add("recomputed_not_pass:$($x['id'])") } }
+    }
+    [pscustomobject]@{ Accepted = ($structure.Count -eq 0 -and $fail.Count -eq 0); StructureValid = ($structure.Count -eq 0); StructureProblems = $structure.ToArray(); Failures = @($fail | Select-Object -Unique); Residual = $residual; NotMeasured = $notMeasured }
+}
+
 function Get-NotMeasuredChecks { , @($script:NotMeasured | ForEach-Object { New-Check F $_.id $_.name 'NOT MEASURED' ([ordered]@{ assumedBlocked = $false }) }) }
 
 # ------------------------------------------------------------------------------------------------ re-evaluation of an existing record
@@ -699,4 +767,4 @@ function Invoke-LabIsolation {
     & $done $(if (@($all | Where-Object { $_['status'] -eq 'FAIL' }).Count) { 1 } else { 0 }) 'applied_checked' $all
 }
 
-Export-ModuleMember -Function Get-GatewayAssessment, Invoke-LabReevaluation, Get-LabIsolationConstants, Compare-Members, Get-LabMemberNames, Test-Topology, Get-RuntimeRightsViolations, Get-NonCompliantFixture, Get-NonCompliantExpected, Test-RuntimeRights, New-ProbeCreateArgs, New-LabPlan, New-ControlPlan, ConvertTo-TrafficChecks, Test-IsolationRecord, Get-NotMeasuredChecks, New-LabBaseline, Invoke-LabIsolation, Get-RunEnvNames, New-RunExpectation, Get-RunProfileViolations, Get-RunCompliantFixture, Get-RunNonCompliantFixture, Get-RunNonCompliantExpected, Test-RunProfileRights, Test-FormalEvidence, New-IsolationEvidence
+Export-ModuleMember -Function Get-GatewayAssessment, Invoke-LabReevaluation, Get-LabIsolationConstants, Compare-Members, Get-LabMemberNames, Test-Topology, Get-RuntimeRightsViolations, Get-NonCompliantFixture, Get-NonCompliantExpected, Test-RuntimeRights, New-ProbeCreateArgs, New-LabPlan, New-ControlPlan, ConvertTo-TrafficChecks, Test-IsolationRecord, Get-NotMeasuredChecks, New-LabBaseline, Invoke-LabIsolation, Get-RunEnvNames, New-RunExpectation, Get-RunProfileViolations, Get-RunCompliantFixture, Get-RunNonCompliantFixture, Get-RunNonCompliantExpected, Test-RunProfileRights, Test-FormalEvidence, New-IsolationEvidence, New-FormalIsolationRecord, Get-FormalAcceptance

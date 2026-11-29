@@ -296,6 +296,64 @@ Invoke-TestMain {
     $recJson = ConvertFrom-JsonStrict -Text (ConvertTo-CanonicalJson -Value (New-FormalRec))
     Test-Case 'RequireFormal: the formal record read back from canonical JSON passes (the boolean survives the round trip)' ((Test-IsolationRecord -Record $recJson -RequireFormal).Count -eq 0) ((Test-IsolationRecord -Record $recJson -RequireFormal) -join ',')
 
+    # ---------------------------------------------------------------- formal acceptance (M4-2A): a valid structure is not an accepted result
+    # the complete check set of the applied-state test (groups A to D and the seven F paths), as a hand-written synthetic record
+function New-FullRec {
+    param([scriptblock]$Mutate)
+    $r = New-FormalRec
+    $ids = @{ A = @('A1', 'A2', 'A3', 'A4', 'A5', 'A6-legacy-app', 'A6-legacy-db', 'A7', 'A8', 'A9'); B = @('B-C1', 'B-C2', 'B-C3', 'B-C4', 'B-C5', 'B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9-dns-legacy-app', 'B9-dns-legacy-db', 'B10', 'B10-ip', 'B11'); C = @('C-C1', 'C-fwd-absolute-external', 'C-fwd-host-db', 'C-fwd-absolute-db', 'C-connect', 'C-host') }
+    $ck = [System.Collections.Generic.List[object]]::new()
+    foreach ($g in 'A', 'B', 'C') { foreach ($i in $ids[$g]) { $ck.Add((New-Ck $g $i -Ctl ($i -like '*-C[0-9]'))) } }
+    $ck.Add((New-Ck A 'A-C1' -Ctl $true)); $ck.Add((New-Ck A 'A-C2' -Ctl $true))
+    foreach ($x in @($r['checks'] | Where-Object { $_['group'] -in 'D', 'F' })) { $ck.Add($x) }
+    $r['checks'] = $ck.ToArray()
+    if ($Mutate) { & $Mutate $r }
+    $r
+}
+function Get-Acc { param([scriptblock]$Mutate, $Insp = (New-Fx), $E = $exp) Get-FormalAcceptance -Record (New-FullRec $Mutate) -Inspect $Insp -RunExpect $E }
+    function Test-Acc { param([string]$Name, $A, [bool]$Accepted, [string]$Code = '') $all = @($A.StructureProblems) + @($A.Failures); Test-Case $Name ($A.Accepted -eq $Accepted -and ($Code -eq '' -or $all -contains $Code)) "accepted=$($A.Accepted) codes=$($all -join ',')" }
+    $acc0 = Get-Acc
+    Test-Acc 'acceptance: a complete formal record bound to the expected Image ID and a compliant inspect result is accepted' $acc0 $true
+    Test-Case 'acceptance: unmeasured paths stay visible (seven F checks listed, not counted as success)' ($acc0.NotMeasured.Count -eq 7 -and $acc0.Residual.Count -eq 0)
+    foreach ($id in 'D1', 'D2', 'D3', 'D-C1', 'D-C2') {
+        $ic = $id
+        $a = Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq $ic })['status'] = 'FAIL' }
+        Test-Acc "acceptance: a well-formed record whose $id is FAIL has a valid structure but is NOT accepted" $a $false "record_check_not_pass:$id"
+        Test-Case "acceptance: ($id FAIL) the structure is valid, the failure is a separate finding" ($a.StructureValid -and $a.Failures -contains "record_check_failed:$id")
+        $b = Get-Acc { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['id'] -cne $ic }) }
+        Test-Acc "acceptance: a record without $id is NOT accepted (a missing result is never a success)" $b $false "formal_check_missing:$id"
+    }
+    Test-Acc 'acceptance: a FAIL in any other group is NOT accepted' (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B1' })['status'] = 'FAIL' }) $false 'record_check_failed:B1'
+    foreach ($id in 'A4', 'A-C2', 'B-C1', 'B3', 'B10', 'B11', 'C-C1', 'C-connect', 'C-host') {
+    $ic = $id
+    Test-Acc "acceptance: a missing required check $id is NOT accepted" (Get-Acc { param($r) $r['checks'] = @($r['checks'] | Where-Object { $_['id'] -cne $ic }) }) $false "required_missing:$id"
+    Test-Acc "acceptance: a required check $id recorded NOT MEASURED is NOT accepted" (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq $ic })['status'] = 'NOT MEASURED' }) $false "required_not_measured:$id"
+    Test-Acc "acceptance: a required check $id that FAILED is NOT accepted" (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq $ic })['status'] = 'FAIL' }) $false "required_failed:$id"
+}
+Test-Acc 'acceptance: a duplicated required check is NOT accepted' (Get-Acc { param($r) $r['checks'] += (New-Ck A 'A1') }) $false 'required_duplicate:A1'
+Test-Acc 'acceptance: B10-ip RESIDUAL (explicitly allowed by the design) is accepted and stays listed as residual' (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B10-ip' })['status'] = 'RESIDUAL' }) $true
+Test-Case 'acceptance: the residual check is reported to the caller' ((Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B10-ip' })['status'] = 'RESIDUAL' }).Residual -contains 'B10-ip')
+Test-Acc 'acceptance: B-C5 NOT MEASURED (no external control, explicitly allowed by the design) is accepted and stays listed' (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B-C5' })['status'] = 'NOT MEASURED' }) $true
+Test-Case 'acceptance: the NOT MEASURED B-C5 is reported to the caller' ((Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B-C5' })['status'] = 'NOT MEASURED' }).NotMeasured -contains 'B-C5')
+Test-Acc 'acceptance: B10-ip must not be NOT MEASURED' (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B10-ip' })['status'] = 'NOT MEASURED' }) $false 'required_not_measured:B10-ip'
+Test-Acc 'acceptance: RESIDUAL on any other required check is refused (record format)' (Get-Acc { param($r) ($r['checks'] | Where-Object { $_['id'] -ceq 'B3' })['status'] = 'RESIDUAL' }) $false 'residual_not_allowed:B3'
+Test-Acc 'acceptance: the old-format record (no key formal) is never a substitute' (Get-FormalAcceptance -Record $legacyRec -Inspect (New-Fx) -RunExpect $exp) $false 'formal_required'
+    Test-Acc 'acceptance: formal = false is refused' (Get-Acc { param($r) $r['formal'] = $false }) $false 'formal_required'
+    Test-Acc 'acceptance: a missing record is refused' (Get-FormalAcceptance -Record $null -Inspect (New-Fx) -RunExpect $exp) $false 'record_missing'
+    $otherImg = 'sha256:' + ('b' * 64)
+    Test-Acc 'acceptance: a record bound to another Image ID than the expectation of the gate is refused (evidence and D3 both)' (Get-Acc { param($r) $r.evidence['runtimeImageId'] = $otherImg; ($r['checks'] | Where-Object { $_['id'] -ceq 'D3' })['observed'] = [ordered]@{ actualImageId = $otherImg; expectedImageId = $otherImg } } (New-Fx)) $false 'evidence_image_not_expected'
+    Test-Acc 'acceptance: the record claims PASS but the inspect result of the Run has another Image ID -> refused by re-derivation' (Get-Acc $null (New-Fx { param($f) $f.Image = $otherImg })) $false 'recomputed_not_pass:D3'
+    Test-Acc 'acceptance: the record claims PASS but the inspect result has a second writable mount -> refused by re-derivation' (Get-Acc $null (New-Fx { param($f) $f.Mounts += @{ Type = 'bind'; Source = '/host/x'; Destination = '/extra'; RW = $true } })) $false 'recomputed_not_pass:D1'
+    Test-Acc 'acceptance: the inspect result of another Run (volume and label) is refused' (Get-Acc $null (New-Fx) (New-RunExpectation -ImageId $IMG -RunId 'run-20261128T010203Z-ffffffffffff')) $false 'recomputed_not_pass:D1'
+    Test-Acc 'acceptance: no inspect result is refused' (Get-Acc $null $null) $false 'inspect_missing'
+    Test-Acc 'acceptance: no expectation is refused' (Get-Acc $null (New-Fx) $null) $false 'expectation_missing'
+    Test-Acc 'acceptance: an invalid expected Image ID is refused' (Get-Acc $null (New-Fx) (New-RunExpectation -ImageId 'phoenix/discovery-runtime:m4' -RunId $RID)) $false
+    $built = New-FormalIsolationRecord -Checks (New-FullRec).checks -Evidence (New-Ev)
+    Test-Case 'acceptance: New-FormalIsolationRecord builds a record that passes -RequireFormal and is accepted' ($built['formal'] -eq $true -and (Test-IsolationRecord -Record $built -RequireFormal).Count -eq 0 -and (Get-FormalAcceptance -Record $built -Inspect (New-Fx) -RunExpect $exp).Accepted)
+    Test-Throws 'acceptance: New-FormalIsolationRecord adds no check and throws when a required one is missing' { New-FormalIsolationRecord -Checks @((New-Ck A 'A1')) -Evidence (New-Ev) } '*formal record format violation*formal_check_missing:D1*'
+    $rtAcc = ConvertFrom-JsonStrict -Text (ConvertTo-CanonicalJson -Value (New-FullRec))
+    Test-Case 'acceptance: the record read back from canonical JSON is accepted (types survive)' ((Get-FormalAcceptance -Record $rtAcc -Inspect (New-Fx) -RunExpect $exp).Accepted)
+
     $m = Compare-Members -Actual @('a', 'b') -Expected @('a')
     Test-Case 'A member comparison reports an extra member and a missing one' (-not $m.Equal -and ($m.Extra -contains 'b') -and -not (Compare-Members -Actual @('a') -Expected @('a', 'c')).Equal)
     $nm = Get-NotMeasuredChecks

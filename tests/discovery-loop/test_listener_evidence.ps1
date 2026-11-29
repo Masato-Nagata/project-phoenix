@@ -145,6 +145,47 @@ Test-Case 'plan: the plan lists approvals and the unmeasured paths' ($plan.Requi
 Test-Throws 'plan: a tag instead of an image ID is refused' { Get-ListenerMeasurementPlan -ToolchainImageId 'node:latest' -ProbeScriptHostPath 'x' -RuntimeContainerId 'abcdef123456' -ControlContainerId '123456abcdef' } '*full image ID*'
 Test-Throws 'plan: a container name instead of an ID is refused' { Get-ListenerMeasurementPlan -ToolchainImageId $img -ProbeScriptHostPath 'x' -RuntimeContainerId 'phoenix-runtime' -ControlContainerId '123456abcdef' } '*Container IDs*'
 
+# --- M4-2A: connected sockets are kept, and the procfs verdict is never the formal PASS ---
+function RowR { param([int]$N, [string]$Local, [string]$Remote, [string]$St) "   ${N}: $Local $Remote $St 00000000:00000000 00:00000000 00000000     0        0 12345 1 0000000000000000 100 0 0 10 0`n" }
+$pc = ConvertFrom-ProcNetTable -Text (Tbl 'udp' @((RowR 0 (Port4 53) '0A000002:0035' '01'), (RowR 1 (Port4 5353) '00000000:0000' '07'))) -Table udp
+Test-Case 'connected UDP: the state 01 socket is kept with its local port and peer, apart from the bound listener' ($pc.ok -and $pc.Listeners.Count -eq 1 -and $pc.Listeners[0].port -eq 5353 -and $pc.Connected.Count -eq 1 -and $pc.Connected[0].port -eq 53 -and $pc.Connected[0].remote -ceq '0A000002:0035')
+Test-Case 'connected UDP: a connected socket is not counted as a listener (the existing state 07 judgement is unchanged)' ((ConvertFrom-ProcNetTable -Text (Tbl 'udp' @((RowR 0 (Port4 53) '0A000002:0035' '01'))) -Table udp).Listeners.Count -eq 0)
+$vc = Get-V (New-Obs -Replace @{ udp = Ok (Tbl 'udp' @((RowR 0 (Port4 53) '0A000002:0035' '01'))) })
+Test-Case 'connected UDP: the verdict keeps the observation in ConnectedSockets and the status stays no_listener_verified' ($vc.Status -eq 'no_listener_verified' -and (@($vc.ConnectedSockets) -contains 'udp:53->0A000002:0035') -and @($vc.Listeners).Count -eq 0)
+Test-Case 'verdict: FormalPass is always false; the procfs verdict alone is not the formal PASS of 4.12 (a)' ((Get-V (New-Obs)).FormalPass -eq $false -and (Get-V (New-Obs)).Status -eq 'no_listener_verified' -and (Get-V (New-Obs)).FormalNote -match 'not the formal PASS')
+Test-Case 'verdict: the target kind is part of the verdict' ((Get-V (New-Obs)).TargetKind -ceq 'real_runtime' -and (Get-V (New-Obs) 'diagnostic').TargetKind -ceq 'diagnostic')
+$IMGL = 'sha256:' + ('a' * 64); $NETL = 'phoenix-discovery-lab'
+$tcpOk = @{ ControlConnected = $true; ExpectedPorts = @(8080, 3306); Results = @{ '8080' = 'closed'; '3306' = 'closed' } }
+$cleanObs = New-Obs -Replace @{ tcp = Ok (Tbl 'tcp'); udp = Ok (Tbl 'udp') }
+$udpOk = @{ ExpectedPorts = @(53, 5353); Results = @{ '53' = 'no_response'; '5353' = 'icmp_unreachable' } }
+function Get-F { param($V = (Get-V $cleanObs), $Actual = $IMGL, $Expected = $IMGL, $Net = $NETL, $ExpNet = $NETL, $Tcp = $tcpOk, $Udp = $udpOk) Get-ListenerFormalDecision -Verdict $V -ActualImageId $Actual -ExpectedImageId $Expected -ObservedNetwork $Net -ExpectedNetwork $ExpNet -TcpPortCheck $Tcp -UdpPortCheck $Udp }
+$f0 = Get-F
+Test-Case 'formal: procfs no_listener_verified + real runtime + exact Image ID + expected network + TCP refusals with a connected control -> FormalPass' ($f0.FormalPass -and $f0.Reasons.Count -eq 0) ($f0.Reasons -join ',')
+Test-Case 'formal: UDP closure rests on procfs with control; a performed UDP check is required; no-response is never counted as closure' ($f0.UdpClosureBasis -ceq 'procfs_tables_with_positive_control_and_performed_udp_check' -and $f0.RemoteUdpScan -ceq 'performed' -and $f0.UdpNoResponseCountedAsClosure -eq $false)
+function Test-F { param([string]$Name, $F, [string]$Code) Test-Case $Name (-not $F.FormalPass -and ($F.Reasons -join ',') -like "*$Code*") ($F.Reasons -join ',') }
+Test-F 'formal: the procfs verdict of a diagnostic target (for example sleep) is refused' (Get-F -V (Get-V (New-Obs) 'diagnostic')) 'procfs_not_verified:diagnostic_only'
+Test-F 'formal: a listener_present verdict is refused' (Get-F -V (Get-V (New-Obs -Replace @{ tcp = Ok (Tbl 'tcp' @((Row 0 (Port4 8080) '0A'))) }))) 'procfs_not_verified:listener_present'
+Test-F 'formal: a missing verdict is refused' (Get-F -V $null) 'procfs_verdict_missing'
+Test-F 'formal: a connected UDP socket is not silently accepted' (Get-F -V $vc)
+Test-Case 'formal: an ESTABLISHED TCP socket stays an observation and does not block' ((Get-F -V (Get-V (New-Obs -Replace @{ udp = Ok (Tbl 'udp') }))).FormalPass) 'connected_socket_observed'
+Test-F 'formal: without the TCP port check the procfs verdict is not enough' (Get-F -Tcp $null) 'tcp_port_check_missing'
+Test-F 'formal: a TCP control that did not connect makes the check blind' (Get-F -Tcp @{ ControlConnected = $false; ExpectedPorts = @(8080); Results = @{ '8080' = 'closed' } }) 'tcp_control_not_connected'
+Test-F 'formal: a TCP port that connected is open' (Get-F -Tcp @{ ControlConnected = $true; ExpectedPorts = @(8080); Results = @{ '8080' = 'connected' } }) 'tcp_port_open:8080'
+Test-F 'formal: a TCP port that timed out (blocked) is inconclusive, not closed' (Get-F -Tcp @{ ControlConnected = $true; ExpectedPorts = @(8080); Results = @{ '8080' = 'blocked' } }) 'tcp_port_inconclusive:8080'
+Test-F 'formal: an expected TCP port without a result is inconclusive' (Get-F -Tcp @{ ControlConnected = $true; ExpectedPorts = @(8080, 9); Results = @{ '8080' = 'closed' } }) 'tcp_port_inconclusive:9'
+Test-F 'formal: another Image ID than the expected one is refused' (Get-F -Actual ('sha256:' + ('b' * 64))) 'image_id_mismatch'
+Test-F 'formal: a tag in place of an Image ID is refused' (Get-F -Actual 'phoenix/discovery-runtime:m4') 'image_id_invalid'
+Test-F 'formal: another network than the expected one is refused' (Get-F -Net 'bridge') 'network_mismatch'
+Test-F 'formal: an unidentified network is refused' (Get-F -Net '') 'network_unidentified'
+Test-F 'formal: a UDP datagram response is a listener' (Get-F -Udp @{ ExpectedPorts = @(53); Results = @{ '53' = 'response' } }) 'udp_port_responded:53'
+$fn = Get-F -Udp @{ ExpectedPorts = @(53, 5353); Results = @{ '53' = 'no_response'; '5353' = 'icmp_unreachable' } }
+Test-Case 'formal: UDP no-response is inconclusive: kept as such, not a failure and not a proof; icmp_unreachable is accepted' ($fn.FormalPass -and (@($fn.UdpInconclusivePorts) -join ',') -ceq '53')
+Test-F 'formal: without a UDP port check procfs alone is NOT a formal PASS (task 4.12 (a) requires a TCP and UDP port scan)' (Get-F -Udp $null) 'udp_port_check_missing'
+Test-F 'formal: an empty UDP check (no expected ports) is not a performed scan' (Get-F -Udp @{ ExpectedPorts = @(); Results = @{} }) 'udp_port_check_missing'
+Test-F 'formal: an expected UDP port without a result was not measured' (Get-F -Udp @{ ExpectedPorts = @(53, 5353); Results = @{ '53' = 'no_response' } }) 'udp_port_not_measured:5353'
+Test-Case 'formal: a performed UDP check with only no_response passes the check but never counts no-response as closure' ((Get-F -Udp @{ ExpectedPorts = @(53); Results = @{ '53' = 'no_response' } }).UdpNoResponseCountedAsClosure -eq $false -and (Get-F -Udp @{ ExpectedPorts = @(53); Results = @{ '53' = 'no_response' } }).RemoteUdpScan -ceq 'performed')
+Test-Case 'formal: the UDP scan is reported NOT MEASURED when it was not performed' ((Get-F -Udp $null).RemoteUdpScan -ceq 'NOT MEASURED')
+Test-F 'formal: an unknown UDP result class is refused' (Get-F -Udp @{ ExpectedPorts = @(53); Results = @{ '53' = 'closed' } }) 'udp_result_unknown:53'
 Write-Host ("PASS={0} FAIL={1}" -f $script:PassCount, $script:FailCount)
 Remove-TempDirs
 exit $(if ($script:FailCount -eq 0) { 0 } else { 1 })

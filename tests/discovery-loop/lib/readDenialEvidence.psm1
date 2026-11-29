@@ -97,6 +97,37 @@ function Get-ObsResultMap {
     $map
 }
 
+# Judges the credentials that the fixture probe read from /proc/self/status of its own process (M4-2A). They describe the SYNTHETIC fixture principals only
+# and are never the evidence of the real Evaluator's rights. `not_observed` (an older probe output without `proc`) is not `verified`.
+#   control   : real, effective, saved and filesystem UID and GID are all 0; the masks are well formed (capabilities are recorded, not judged).
+#   restricted: all four UIDs and all four GIDs are 10001, no supplementary group, CapEff and CapPrm are all zero, and euid/egid equal the recorded ones.
+function Test-ProcCredentials {
+    param($Proc, [ValidateSet('control', 'restricted')][string]$Principal, $Euid, $Egid)
+    $r = @{ Status = 'not_observed'; Problems = @() }
+    if ($null -eq $Proc) { return $r }
+    $bad = [System.Collections.Generic.List[string]]::new()
+    $ids = { param($v) $v -is [System.Collections.IList] -and $v.Count -eq 4 -and @($v | Where-Object { $_ -isnot [int] -and $_ -isnot [long] }).Count -eq 0 }
+    $mask = { param($v) $v -is [string] -and $v -cmatch '\A[0-9a-f]{16}\z' }
+    if ($Proc -isnot [System.Collections.IDictionary] -or $Proc['status'] -cne 'ok') { $bad.Add("${Principal}_proc_unreadable") }
+    elseif (-not (& $ids $Proc['uid']) -or -not (& $ids $Proc['gid']) -or $Proc['groups'] -isnot [System.Collections.IList] -or -not (& $mask $Proc['capEff']) -or -not (& $mask $Proc['capPrm'])) { $bad.Add("${Principal}_proc_malformed") }
+    else {
+        $uid = @($Proc['uid']); $gid = @($Proc['gid'])
+        if ($uid[1] -ne $Euid) { $bad.Add("${Principal}_proc_euid_mismatch") }
+        if ($gid[1] -ne $Egid) { $bad.Add("${Principal}_proc_egid_mismatch") }
+        $wantUid = if ($Principal -eq 'control') { 0 } else { $script:RestrictedUid }
+        $wantGid = if ($Principal -eq 'control') { 0 } else { $script:RestrictedGid }
+        if (@($uid | Where-Object { $_ -ne $wantUid }).Count -gt 0) { $bad.Add("${Principal}_uid_not_uniform") }
+        if (@($gid | Where-Object { $_ -ne $wantGid }).Count -gt 0) { $bad.Add("${Principal}_gid_not_uniform") }
+        if ($Principal -eq 'restricted') {
+            if (@($Proc['groups']).Count -gt 0) { $bad.Add('restricted_supplementary_groups') }
+            if ($Proc['capEff'] -cne '0000000000000000') { $bad.Add('restricted_cap_eff_not_zero') }
+            if ($Proc['capPrm'] -cne '0000000000000000') { $bad.Add('restricted_cap_prm_not_zero') }
+        }
+    }
+    $r.Problems = @($bad)
+    $r.Status = if ($bad.Count -eq 0) { 'verified' } else { 'violated' }
+    $r
+}
 # The verdict. Order of precedence: exec_failed, insufficient_evidence, target_absent, control_failed, readable, denied_verified.
 function Get-ReadDenialVerdict {
     param([string]$StdOut, [int]$ExitCode, [string]$FixtureId)
@@ -104,6 +135,7 @@ function Get-ReadDenialVerdict {
     $out = [ordered]@{
         Status = $null; Reasons = @(); Targets = @(); Scope = 'synthetic_fixture'; EvidenceKind = 'test_evidence'
         IndependentDenialAssurance = 'unverified'; RealEvaluatorMeasured = $false
+        Credentials = [ordered]@{ Status = 'not_observed'; Scope = 'synthetic_fixture_principals'; Control = $null; Restricted = $null }
     }
     $fin = { param($s, $why) $out.Status = $s; $out.Reasons = @($why); [pscustomobject]$out }
     $p = ConvertFrom-ReadDenialOutput -StdOut $StdOut -ExitCode $ExitCode
@@ -116,6 +148,11 @@ function Get-ReadDenialVerdict {
     }
     if ($p.Control['euid'] -ne 0) { $problems.Add('control_not_root') }
     if ($p.Restricted['euid'] -ne $script:RestrictedUid -or $p.Restricted['egid'] -ne $script:RestrictedGid) { $problems.Add('restricted_not_10001') }
+    $cc = Test-ProcCredentials -Proc $p.Control['proc'] -Principal control -Euid $p.Control['euid'] -Egid $p.Control['egid']
+    $rc = Test-ProcCredentials -Proc $p.Restricted['proc'] -Principal restricted -Euid $p.Restricted['euid'] -Egid $p.Restricted['egid']
+    foreach ($x in @($cc.Problems) + @($rc.Problems)) { $problems.Add($x) }
+    $out.Credentials = [ordered]@{ Status = $(if ($cc.Status -eq 'violated' -or $rc.Status -eq 'violated') { 'violated' } elseif ($cc.Status -eq 'verified' -and $rc.Status -eq 'verified') { 'verified' } else { 'not_observed' })
+        Scope = 'synthetic_fixture_principals'; Control = $p.Control['proc']; Restricted = $p.Restricted['proc'] }
     $cm = Get-ObsResultMap $p.Control $ids $problems 'control'
     $rm = Get-ObsResultMap $p.Restricted $ids $problems 'restricted'
     $expectedSha = @{}
@@ -190,4 +227,4 @@ function Get-ReadDenialMeasurementPlan {
     }
 }
 
-Export-ModuleMember -Function Get-Sha256HexOfString, Get-ReadDenialFixtureSpec, Get-ReadProbeOutcome, ConvertFrom-ReadDenialOutput, Get-ReadDenialVerdict, Get-ReadDenialMeasurementPlan
+Export-ModuleMember -Function Test-ProcCredentials, Get-Sha256HexOfString, Get-ReadDenialFixtureSpec, Get-ReadProbeOutcome, ConvertFrom-ReadDenialOutput, Get-ReadDenialVerdict, Get-ReadDenialMeasurementPlan

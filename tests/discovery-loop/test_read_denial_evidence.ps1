@@ -145,6 +145,33 @@ Test-Case 'plan: approvals and the uncovered real-evaluator measurement are list
 Test-Throws 'plan: a tag instead of an image ID is refused' { Get-ReadDenialMeasurementPlan -ToolchainImageId 'node:latest' -ProbeScriptHostPath 'x' -FixtureId $FID } '*full image ID*'
 Test-Throws 'plan: a fixture id with unsafe characters is refused' { Get-ReadDenialMeasurementPlan -ToolchainImageId $img -ProbeScriptHostPath 'x' -FixtureId 'a b;c' } '*FixtureId*'
 
+# --- M4-2A: credentials from /proc/self/status (synthetic fixture principals only) ---
+function New-Proc { param([int[]]$Uid, [int[]]$Gid, [int[]]$Groups = @(), [string]$CapEff = '0000000000000000', [string]$CapPrm = '0000000000000000') [ordered]@{ status = 'ok'; uid = $Uid; gid = $Gid; groups = @($Groups); capEff = $CapEff; capPrm = $CapPrm } }
+$cProc = New-Proc @(0, 0, 0, 0) @(0, 0, 0, 0) -CapEff '00000000000000c0' -CapPrm '00000000000000c0'
+$rProc = New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 10001)
+function Get-C { param($Ctl = $cProc, $Res = $rProc) $m = @{}; if ($null -ne $Ctl) { $m['control.proc'] = $Ctl }; if ($null -ne $Res) { $m['restricted.proc'] = $Res }; Get-V (New-Stdout -Meta $m) }
+$vp = Get-C
+Test-Case 'credentials: real, effective, saved and filesystem ids, groups and both capability masks are recorded and verified for both principals' ($vp.Status -eq 'denied_verified' -and $vp.Credentials.Status -ceq 'verified' -and @($vp.Credentials.Restricted.uid).Count -eq 4 -and $vp.Credentials.Restricted.capEff -ceq '0000000000000000' -and $vp.Credentials.Control.capPrm -ceq '00000000000000c0') ($vp.Status + ' ' + ($vp.Reasons -join ','))
+Test-Case 'credentials: the scope is the synthetic fixture principals, and the real Evaluator assurance stays unverified' ($vp.Credentials.Scope -ceq 'synthetic_fixture_principals' -and $vp.IndependentDenialAssurance -ceq 'unverified' -and $vp.RealEvaluatorMeasured -eq $false)
+$vn = Get-V (New-Stdout)
+Test-Case 'credentials: output without proc is not_observed (not verified); the denial verdict itself is unchanged' ($vn.Credentials.Status -ceq 'not_observed' -and $vn.Status -eq 'denied_verified')
+foreach ($case in @(
+    @{ N = 'a saved uid of 0 in the restricted principal'; R = (New-Proc @(10001, 10001, 0, 10001) @(10001, 10001, 10001, 10001)); Code = 'restricted_uid_not_uniform' }
+    @{ N = 'a filesystem gid of 0 in the restricted principal'; R = (New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 0)); Code = 'restricted_gid_not_uniform' }
+    @{ N = 'a supplementary group in the restricted principal'; R = (New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 10001) -Groups @(0)); Code = 'restricted_supplementary_groups' }
+    @{ N = 'a non-zero CapEff in the restricted principal'; R = (New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 10001) -CapEff '0000000000000002'); Code = 'restricted_cap_eff_not_zero' }
+    @{ N = 'a non-zero CapPrm in the restricted principal'; R = (New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 10001) -CapPrm '0000000000000001'); Code = 'restricted_cap_prm_not_zero' }
+    @{ N = 'a malformed capability mask'; R = (New-Proc @(10001, 10001, 10001, 10001) @(10001, 10001, 10001, 10001) -CapEff 'zz'); Code = 'restricted_proc_malformed' }
+    @{ N = 'an unreadable proc record'; R = [ordered]@{ status = 'error:EACCES' }; Code = 'restricted_proc_unreadable' }
+    @{ N = 'a proc euid that differs from the recorded euid'; R = (New-Proc @(10001, 0, 10001, 10001) @(10001, 10001, 10001, 10001)); Code = 'restricted_proc_euid_mismatch' }
+)) {
+    $r = Get-C -Res $case.R
+    Test-Case "credentials: $($case.N) is not accepted ($($case.Code))" ($r.Status -eq 'insufficient_evidence' -and $r.Credentials.Status -ceq 'violated' -and $r.Reasons -contains $case.Code) ($r.Status + ' ' + ($r.Reasons -join ','))
+}
+$rc = Get-C -Ctl (New-Proc @(0, 0, 1000, 0) @(0, 0, 0, 0))
+Test-Case 'credentials: a control principal whose saved uid is not 0 is not accepted' ($rc.Status -eq 'insufficient_evidence' -and $rc.Reasons -contains 'control_uid_not_uniform')
+$rp = Get-C -Ctl $null
+Test-Case 'credentials: only one principal observed -> not_observed, never verified' ($rp.Credentials.Status -ceq 'not_observed')
 Write-Host ("PASS={0} FAIL={1}" -f $script:PassCount, $script:FailCount)
 Remove-TempDirs
 exit $(if ($script:FailCount -eq 0) { 0 } else { 1 })

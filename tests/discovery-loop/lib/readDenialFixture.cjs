@@ -2,7 +2,10 @@
 // Synthetic read-denial fixture probe (task 4.11 (c), M4-1C1e). Plan-only artefact: it has NOT been run by the author of this change.
 // It runs in one container started as root with a tmpfs at /fx. It creates the synthetic fixture described by PHX_FIXTURE_SPEC (written by
 // readDenialEvidence.psm1), runs the control probe as root, then re-runs the same probe in a child process with UID/GID 10001:10001.
-// It prints exactly two lines `PHX_OBS {json}` and never reads any path outside /fx. It has no access to evaluation/ or any real data.
+// It prints exactly two lines `PHX_OBS {json}` and never reads any path outside /fx, except /proc/self/status (the credentials of its own process,
+// see procCredentials). It has no access to evaluation/ or any real data.
+// The credentials recorded here are those of the SYNTHETIC fixture principals (root control, UID/GID 10001 child). They are not the credentials of the
+// real Evaluator or of a real Run; the real principals are measured separately (M5).
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -31,9 +34,23 @@ function observe(target) {
     return { id: target.id, op: target.op, code: (e && e.code) || 'EUNKNOWN' };
   }
 }
+// Credentials of this process from /proc/self/status: real, effective, saved and filesystem UID/GID, supplementary groups, effective and permitted
+// capabilities. Fields are copied as text (decimal ids, 16-digit hex masks); a missing or unparsable field is reported as an error, never defaulted.
+function procCredentials() {
+  try {
+    const t = fs.readFileSync('/proc/self/status', 'utf8');
+    const line = (k) => { const m = new RegExp('^' + k + ':[ \t]*(.*)$', 'm').exec(t); return m ? m[1].trim() : null; };
+    const ids = (k) => { const v = line(k); const a = v === null ? [] : v.split(/\s+/); return a.length === 4 && a.every((x) => /^[0-9]+$/.test(x)) ? a.map(Number) : null; };
+    const groups = line('Groups');
+    const cap = (k) => { const v = line(k); return v !== null && /^[0-9a-f]{16}$/.test(v) ? v : null; };
+    const o = { status: 'ok', uid: ids('Uid'), gid: ids('Gid'), groups: groups === null ? null : (groups === '' ? [] : groups.split(/\s+/).map(Number)), capEff: cap('CapEff'), capPrm: cap('CapPrm') };
+    if (o.uid === null || o.gid === null || o.groups === null || o.capEff === null || o.capPrm === null || o.groups.some((g) => !Number.isInteger(g))) return { status: 'error:unparsable' };
+    return o;
+  } catch (e) { return { status: 'error:' + ((e && e.code) || 'unknown') }; }
+}
 function observeAll(principal) {
   return {
-    schema: SCHEMA, principal, fixtureId, euid: process.geteuid(), egid: process.getegid(),
+    schema: SCHEMA, principal, fixtureId, euid: process.geteuid(), egid: process.getegid(), proc: procCredentials(),
     results: spec.Targets.map(observe),
   };
 }

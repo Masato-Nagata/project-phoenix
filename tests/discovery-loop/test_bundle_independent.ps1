@@ -215,4 +215,43 @@ Invoke-TestMain {
     Test-Case 'document: four keys in canonical order, no final line feed, no byte-order mark' ($doc.Ok -and $doc.Text.StartsWith('{"files":[') -and $doc.Text.Contains('"hashRule":"dist-bundle-sha256-v1","roots":[') -and $doc.Text.EndsWith('"skippedDirectories":[]}') -and $doc.Bytes[0] -eq 0x7B)
     Test-Fail 'document: a sha256 that is not 64 lowercase hexadecimal characters is refused' (New-IndependentBundleDocument -Roots $roots -Files (@([pscustomobject]@{ Path = "$($roots[0])/a.js"; Sha256 = ('A' * 64) }) + $others)) 'bundle_read_failed'
     Test-Fail 'document: a skipped directory outside every root is refused' (New-IndependentBundleDocument -Roots $roots -SkippedDirectories @('packages/x/dist/node_modules') -Files ($f1 + $others)) 'bundle_path_invalid'
+
+    # ---- M4-2A: the acquisition commands and the comparison (synthetic tree, host sh; no Docker)
+    Write-Host '=== M4-2A: acquisition commands and comparison ===' -ForegroundColor Cyan
+    $cmds = Get-BundleAcquisitionCommands
+    Test-Case 'acquisition: both commands are sh -c argument vectors naming exactly the four roots, with no variable part' ($cmds.Listing[0] -ceq 'sh' -and $cmds.HashList[1] -ceq '-c' -and @($roots | Where-Object { $cmds.Listing[2].Contains($_) -and $cmds.HashList[2].Contains($_) }).Count -eq 4)
+    Test-Case 'acquisition: the listing prunes node_modules and writes the sentinel only after find succeeded (&&); the hash list the same' ($cmds.Listing[2] -match "-name node_modules -prune -printf .* && printf 'E" -and $cmds.HashList[2] -match "-prune -o -type f -exec sha256sum -z --text -- \{\} \+ && printf 'END" )
+    Test-Throws 'acquisition: a root outside the path grammar is refused before any string is built' { Get-BundleAcquisitionCommands -Roots @('packages/x; rm -rf /') } '*bundle_path_invalid*'
+    $gitSh = Join-Path (Split-Path (Split-Path (Get-Command git).Source)) 'usr/bin/sh.exe'
+    if (Test-Path -LiteralPath $gitSh) {
+        $tree = New-TempDir
+        foreach ($r in $roots) { [void][IO.Directory]::CreateDirectory((Join-Path $tree "$r/sub")); [IO.File]::WriteAllText((Join-Path $tree "$r/index.js"), "// $r`n"); [IO.File]::WriteAllText((Join-Path $tree "$r/sub/a.js"), "a`n") }
+        [void][IO.Directory]::CreateDirectory((Join-Path $tree "$($roots[0])/node_modules/dep")); [IO.File]::WriteAllText((Join-Path $tree "$($roots[0])/node_modules/dep/x.js"), 'dep')
+        $run = {
+            param([string[]]$Argv)
+            $psi = [System.Diagnostics.ProcessStartInfo]::new($gitSh); $psi.WorkingDirectory = $tree; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.UseShellExecute = $false
+            $psi.Environment['PATH'] = (Split-Path -Parent $gitSh)   # GNU find and sha256sum of Git for Windows, not the Windows FIND.EXE
+            foreach ($a in $Argv[1..($Argv.Count - 1)]) { $psi.ArgumentList.Add($a) }
+            $p = [System.Diagnostics.Process]::Start($psi); $ms = [System.IO.MemoryStream]::new(); $p.StandardOutput.BaseStream.CopyTo($ms); $p.WaitForExit()
+            [pscustomobject]@{ Exit = $p.ExitCode; Bytes = $ms.ToArray() }
+        }
+        $lr = & $run $cmds.Listing; $hr = & $run $cmds.HashList
+        Test-Case 'acquisition (host sh): both commands exit 0 on a synthetic tree' ($lr.Exit -eq 0 -and $hr.Exit -eq 0) "listing=$($lr.Exit) hash=$($hr.Exit)"
+        $ib = New-IndependentBundle -ListingBytes $lr.Bytes -HashListBytes $hr.Bytes
+        Test-Case 'acquisition (host sh): the raw output is accepted by the parsers; 8 files, node_modules listed as skipped and never entered' ($ib.Ok -and $ib.Files.Count -eq 8 -and (@($ib.Skipped) -join ',') -ceq "$($roots[0])/node_modules") "ok=$($ib.Ok) $($ib.Code)/$($ib.Detail)"
+        $expectHash = $ib.Files | Where-Object { $_.path -ceq "$($roots[1])/index.js" } | ForEach-Object { $_.sha256 }
+        $own = Get-Sha256Hex -Bytes ([IO.File]::ReadAllBytes((Join-Path $tree "$($roots[1])/index.js")))
+        Test-Case 'acquisition (host sh): the hash of a file equals the raw-byte SHA-256 computed on the host' ($expectHash -ceq $own)
+        $lcut = $lr.Bytes[0..($lr.Bytes.Length - 5)]
+        Test-Fail 'acquisition (host sh): a listing without its sentinel (an incomplete capture) is refused' (New-IndependentBundle -ListingBytes $lcut -HashListBytes $hr.Bytes) 'bundle_read_failed'
+        # a failing find must not produce the sentinel (the && of the command)
+        $failTree = Join-Path $tree 'packages/verifier'; Remove-Item -LiteralPath (Join-Path $failTree 'dist') -Recurse -Force
+        $lf = & $run $cmds.Listing
+        Test-Case 'acquisition (host sh): a missing root makes find fail and no sentinel is written' ($lf.Exit -ne 0 -and (Read-BundleListing -Bytes $lf.Bytes).Ok -eq $false)
+    } else { Write-Host 'NOT MEASURED: Git sh.exe not found; the acquisition commands were not run on the host' -ForegroundColor Yellow }
+    $okB = New-IndependentBundleDocument -Roots $roots -SkippedDirectories @() -Files ($f1 + $others)
+    Test-Case 'compare: equal hashes match' ((Compare-IndependentBundle -Independent $okB -ReportedSha256 $okB.Sha256).Match)
+    Test-Case 'compare: a different reported hash is a mismatch with its own code' ((Compare-IndependentBundle -Independent $okB -ReportedSha256 ('f' * 64)).Code -ceq 'bundle_hash_mismatch')
+    Test-Case 'compare: a failed independent computation is never a match, even for a well-formed reported hash' ((Compare-IndependentBundle -Independent (Read-BundleListing -Bytes ([byte[]]@())) -ReportedSha256 ('f' * 64)).Code -ceq 'independent_failed')
+    Test-Case 'compare: a malformed reported hash (upper case, short, empty) is refused' ((@(('F' * 64), 'abc', '') | ForEach-Object { (Compare-IndependentBundle -Independent $okB -ReportedSha256 $_).Code }) -join ',' -ceq 'reported_invalid,reported_invalid,reported_invalid')
 }

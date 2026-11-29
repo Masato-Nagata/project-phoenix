@@ -16,6 +16,11 @@
 #   diagnostic_only       the target runs something other than the real runtime entrypoint (for example `sleep`). At best auxiliary evidence.
 #   control_failed        a positive control did not detect its known listener, so the method is blind.
 # A remote UDP port scan is NOT MEASURED by this module (UDP gives no connection-refused signal that proves absence).
+#
+# Connected sockets (state 01) are NOT listeners, but they are not discarded: a connected UDP socket still holds a local port and receives
+# datagrams from its peer. They are kept as `Connected` (parser) and `ConnectedSockets` (verdict). The procfs verdict is never the formal PASS of
+# task 4.12 (a) by itself (`FormalPass` is always false there); Get-ListenerFormalDecision joins it with the real TCP port check, the identity of
+# the runtime (Image ID) and of the network, and treats a UDP "no response" as inconclusive, never as closure.
 Set-StrictMode -Version Latest
 
 $script:Tables = @('tcp', 'tcp6', 'udp', 'udp6')
@@ -24,12 +29,13 @@ $script:Schema = 'phx-listener-obs/1'
 # Parses the text of one /proc/net table. Returns @{ ok; Listeners = @(@{ port; address }) }. A table without the standard header is not ok.
 function ConvertFrom-ProcNetTable {
     param([string]$Text, [ValidateSet('tcp', 'tcp6', 'udp', 'udp6')][string]$Table)
-    $r = @{ ok = $false; Listeners = @(); entries = 0 }
+    $r = @{ ok = $false; Listeners = @(); Connected = @(); entries = 0 }
     if ([string]::IsNullOrWhiteSpace($Text)) { return $r }
     $lines = @($Text -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
     if ($lines.Count -lt 1 -or $lines[0] -notmatch '^\s*sl\s+local_address\s+rem_address\s+st\b') { return $r }
     $want = if ($Table.StartsWith('tcp')) { '0A' } else { '07' }
     $found = [System.Collections.Generic.List[object]]::new()
+    $conn = [System.Collections.Generic.List[object]]::new()
     foreach ($l in $lines | Select-Object -Skip 1) {
         $f = @($l.Trim() -split '\s+')
         if ($f.Count -lt 4 -or $f[0] -notmatch '^\d+:$' -or $f[1] -notmatch '^[0-9A-Fa-f]{8}(?:[0-9A-Fa-f]{24})?:[0-9A-Fa-f]{4}$' -or $f[3] -notmatch '^[0-9A-Fa-f]{2}$') { return $r }
@@ -37,9 +43,13 @@ function ConvertFrom-ProcNetTable {
         if ($f[3].ToUpperInvariant() -eq $want) {
             $parts = $f[1] -split ':'
             $found.Add(@{ port = [Convert]::ToInt32($parts[1], 16); address = $parts[0] })
+        } elseif ($f[3] -eq '01') {
+            # ESTABLISHED (TCP) or connected (UDP): kept with the local port and the peer; not a listener
+            $parts = $f[1] -split ':'
+            $conn.Add(@{ port = [Convert]::ToInt32($parts[1], 16); address = $parts[0]; remote = $f[2] })
         }
     }
-    $r.Listeners = @($found); $r.ok = $true
+    $r.Listeners = @($found); $r.Connected = @($conn); $r.ok = $true
     $r
 }
 
@@ -60,12 +70,12 @@ function Get-TableResults {
     $res = [ordered]@{}
     $tables = if ($Observation -is [System.Collections.IDictionary]) { $Observation['tables'] } else { $null }
     foreach ($t in $script:Tables) {
-        if ($tables -isnot [System.Collections.IDictionary] -or -not $tables.Contains($t)) { $res[$t] = @{ result = 'NOT MEASURED'; listeners = @() }; continue }
+        if ($tables -isnot [System.Collections.IDictionary] -or -not $tables.Contains($t)) { $res[$t] = @{ result = 'NOT MEASURED'; listeners = @(); connected = @() }; continue }
         $e = $tables[$t]
-        if ($e -isnot [System.Collections.IDictionary] -or $e['status'] -cne 'ok' -or $e['text'] -isnot [string]) { $res[$t] = @{ result = 'inspection_failed'; listeners = @() }; continue }
+        if ($e -isnot [System.Collections.IDictionary] -or $e['status'] -cne 'ok' -or $e['text'] -isnot [string]) { $res[$t] = @{ result = 'inspection_failed'; listeners = @(); connected = @() }; continue }
         $p = ConvertFrom-ProcNetTable -Text $e['text'] -Table $t
-        if (-not $p.ok) { $res[$t] = @{ result = 'inspection_failed'; listeners = @() }; continue }
-        $res[$t] = @{ result = $(if ($p.Listeners.Count -gt 0) { 'listener_present' } else { 'none_observed' }); listeners = @($p.Listeners) }
+        if (-not $p.ok) { $res[$t] = @{ result = 'inspection_failed'; listeners = @(); connected = @() }; continue }
+        $res[$t] = @{ result = $(if ($p.Listeners.Count -gt 0) { 'listener_present' } else { 'none_observed' }); listeners = @($p.Listeners); connected = @($p.Connected) }
     }
     $res
 }
@@ -101,10 +111,12 @@ function Get-ListenerVerdict {
     $tables = Get-TableResults $Observation
     $per = [ordered]@{}
     foreach ($t in $script:Tables) { $per[$t] = $tables[$t].result }
-    $out = [ordered]@{ Status = $null; Reasons = @(); PerTable = $per; Listeners = @(); RemoteUdpScan = 'NOT MEASURED'; EvidenceKind = 'listener_observation' }
+    $out = [ordered]@{ Status = $null; Reasons = @(); PerTable = $per; Listeners = @(); ConnectedSockets = @(); RemoteUdpScan = 'NOT MEASURED'; EvidenceKind = 'listener_observation'; TargetKind = $TargetKind
+        FormalPass = $false; FormalNote = 'procfs observation only; it is not the formal PASS of task 4.12 (a) without Get-ListenerFormalDecision' }
     $fin = { param($s, $why) $out.Status = $s; $out.Reasons = @($why); [pscustomobject]$out }
     $found = foreach ($t in $script:Tables) { foreach ($l in $tables[$t].listeners) { "${t}:$($l.port)" } }
     $out.Listeners = @($found)
+    $out.ConnectedSockets = @(foreach ($t in $script:Tables) { foreach ($k in $tables[$t].connected) { "${t}:$($k.port)->$($k.remote)" } })
     if ($TargetKind -eq 'stopped') { return & $fin 'target_stopped' @('target_not_running') }
     if ($null -eq $Observation) { return & $fin 'inspection_failed' @('observation_missing') }
     if ($TargetKind -eq 'unknown') { return & $fin 'inspection_failed' @('target_kind_unknown') }
@@ -123,6 +135,61 @@ function Get-ListenerVerdict {
     & $fin 'no_listener_verified' @('all_four_tables_read', 'positive_controls_detected', 'real_runtime_target')
 }
 
+# The formal decision of task 4.12 (a). The procfs verdict is one input of several; it is never enough alone. All of the following must hold:
+#   * the procfs verdict is no_listener_verified for the REAL runtime (four tables, positive controls) and no connected UDP socket was observed;
+#   * the measured container is the expected one: full Image IDs, equal; and it was on the expected network (names, equal and non-empty);
+#   * a real TCP port check was made: its positive control connected, every expected port was refused (`closed`), none connected;
+#   * a real UDP port check was made (task 4.12 (a) and design "Lab network (M4)" require a TCP and UDP port scan; procfs cannot replace it): every expected
+#     port has a result. A datagram `response` is a listener; `icmp_unreachable` is closure evidence for that port; `no_response` is inconclusive and NEVER
+#     counts as closure (it is listed in UdpInconclusivePorts). The UDP closure claim rests on the procfs tables with their positive control PLUS the UDP
+#     check having been performed. A missing UDP check, or an expected port without a result, is not a formal PASS.
+# The inputs are measurements supplied by the caller; nothing is measured or completed here.
+function Get-ListenerFormalDecision {
+    param(
+        $Verdict, [string]$ActualImageId, [string]$ExpectedImageId, [string]$ObservedNetwork, [string]$ExpectedNetwork,
+        $TcpPortCheck = $null, $UdpPortCheck = $null
+    )
+    $why = [System.Collections.Generic.List[string]]::new()
+    $imgOk = { param($s) $s -is [string] -and $s -cmatch '\Asha256:[0-9a-f]{64}\z' -and $s -cne ('sha256:' + ('0' * 64)) }
+    if ($null -eq $Verdict -or $Verdict.PSObject.Properties['Status'] -eq $null) { $why.Add('procfs_verdict_missing') }
+    else {
+        if ($Verdict.Status -cne 'no_listener_verified') { $why.Add("procfs_not_verified:$($Verdict.Status)") }
+        if ($Verdict.TargetKind -cne 'real_runtime') { $why.Add("target_not_real_runtime:$($Verdict.TargetKind)") }
+        if (@(@($Verdict.ConnectedSockets) | Where-Object { $_ -like 'udp*' }).Count -gt 0) { $why.Add('connected_socket_observed') }   # a connected UDP socket still receives from its peer; an ESTABLISHED TCP socket stays an observation
+    }
+    if (-not (& $imgOk $ExpectedImageId) -or -not (& $imgOk $ActualImageId)) { $why.Add('image_id_invalid') }
+    elseif ($ActualImageId -cne $ExpectedImageId) { $why.Add('image_id_mismatch') }
+    if ([string]::IsNullOrEmpty($ExpectedNetwork) -or [string]::IsNullOrEmpty($ObservedNetwork)) { $why.Add('network_unidentified') }
+    elseif ($ObservedNetwork -cne $ExpectedNetwork) { $why.Add('network_mismatch') }
+    $tcpOk = $false
+    if ($TcpPortCheck -isnot [System.Collections.IDictionary] -or $TcpPortCheck['Results'] -isnot [System.Collections.IDictionary] -or @($TcpPortCheck['ExpectedPorts']).Count -eq 0) { $why.Add('tcp_port_check_missing') }
+    else {
+        $tcpOk = $true
+        if ($TcpPortCheck['ControlConnected'] -ne $true) { $why.Add('tcp_control_not_connected'); $tcpOk = $false }
+        foreach ($port in @($TcpPortCheck['ExpectedPorts'])) {
+            $res = $TcpPortCheck['Results']["$port"]
+            if ($res -ceq 'closed') { continue }
+            $tcpOk = $false
+            if ($res -ceq 'connected') { $why.Add("tcp_port_open:$port") } else { $why.Add("tcp_port_inconclusive:$port") }
+        }
+    }
+    $udpInconclusive = @(); $udpPerformed = $false
+    if ($UdpPortCheck -isnot [System.Collections.IDictionary] -or $UdpPortCheck['Results'] -isnot [System.Collections.IDictionary] -or @($UdpPortCheck['ExpectedPorts']).Count -eq 0) { $why.Add('udp_port_check_missing') }
+    else {
+        $udpPerformed = $true
+        foreach ($port in @($UdpPortCheck['ExpectedPorts'])) {
+            $res = $UdpPortCheck['Results']["$port"]
+            if ($null -eq $res) { $why.Add("udp_port_not_measured:$port"); $udpPerformed = $false }
+            elseif ($res -ceq 'response') { $why.Add("udp_port_responded:$port") }
+            elseif ($res -ceq 'no_response') { $udpInconclusive += "$port" }
+            elseif ($res -cne 'icmp_unreachable') { $why.Add("udp_result_unknown:$port") }
+        }
+    }
+    [pscustomobject]@{
+        FormalPass = ($why.Count -eq 0); Reasons = $why.ToArray(); TcpPortCheck = $tcpOk
+        UdpClosureBasis = 'procfs_tables_with_positive_control_and_performed_udp_check'; UdpNoResponseCountedAsClosure = $false; UdpInconclusivePorts = $udpInconclusive; RemoteUdpScan = $(if ($udpPerformed) { 'performed' } else { 'NOT MEASURED' })
+    }
+}
 # Network-none verdict for the Evaluator and the Audit_Config_Builder (4.12 (b)). The configuration check and the measured isolation are separate.
 # Observation: @{ dev = @{ status; text }; route = @{ status; text } } read inside the container; Control: the same read in a container with a network.
 function Get-InterfaceNames {
@@ -171,4 +238,4 @@ function Get-ListenerMeasurementPlan {
     }
 }
 
-Export-ModuleMember -Function ConvertFrom-ProcNetTable, ConvertFrom-ListenerOutput, Get-ListenerTargetKind, Get-ListenerVerdict, Get-NetworkNoneVerdict, Get-ListenerMeasurementPlan
+Export-ModuleMember -Function ConvertFrom-ProcNetTable, ConvertFrom-ListenerOutput, Get-ListenerTargetKind, Get-ListenerVerdict, Get-ListenerFormalDecision, Get-NetworkNoneVerdict, Get-ListenerMeasurementPlan
