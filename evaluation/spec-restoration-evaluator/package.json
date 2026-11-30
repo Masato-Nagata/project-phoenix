@@ -1,0 +1,22 @@
+{
+  "name": "phoenix-spec-restoration-evaluator",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Independent_Evaluator of Project Phoenix. Own package, not a member of the root npm workspaces. Imports no runtime module. Task 5.1 to 5.4 foundation, obtained under the provisional transition (R21.22).",
+  "type": "module",
+  "engines": {
+    "node": "26.13.0",
+    "npm": "11.20.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "fast-check": "4.10.2",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  }
+}
