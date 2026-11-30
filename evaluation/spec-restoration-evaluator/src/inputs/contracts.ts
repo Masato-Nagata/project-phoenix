@@ -5,9 +5,11 @@
 // NOT implemented, on purpose (the structure extraction could not show them safely):
 //  * the field that carries the Ground_Truth authoring status (it sits inside a part that the extractor suppressed);
 //    a reader function must be injected, and without it the Ground_Truth is refused (fail closed);
-//  * the matcher kinds of reference values and their mapping (OD-5, UNVERIFIED mapping): not parsed here.
-import { isPlainObject } from "../json.js";
+//  * (resolved in M5-2) the matcher kinds of reference values are classified in matcher.ts; parseGroundTruth refuses an
+//    unknown matcher. The mapping of Baseline units to scoring input (request inputs, observed fields) stays UNVERIFIED.
+import { isPlainObject, type Json } from "../json.js";
 import { parseMaskPath } from "../mask.js";
+import { classifyReference } from "./matcher.js";
 import type { RefusalError } from "../verify/verifyFirst.js";
 
 export type ParsedInput<T> = { state: "ok"; value: T } | { state: "invalid"; reason: string };
@@ -81,6 +83,45 @@ function groundTruthUnitIds(v: unknown): string[] | undefined {
   return new Set(out).size === out.length ? out : undefined;
 }
 
+/** True when every `fields` value of the unit's expected_specification is a known reference form (literal, type-only, placeholder). */
+function unitFieldsKnown(unit: { [k: string]: unknown }): boolean {
+  const es = unit["expected_specification"];
+  if (es === undefined) return true;
+  if (!isPlainObject(es)) return false;
+  const fieldsOk = (f: unknown): boolean => {
+    if (f === undefined) return true;
+    if (!isPlainObject(f)) return false;
+    return Object.keys(f).every((k) => classifyReference(f[k] as Json, true).ok);
+  };
+  const se = es["step_expectations"];
+  if (se !== undefined) {
+    if (!isPlainObject(se)) return false;
+    for (const k of Object.keys(se)) {
+      const step = se[k];
+      if (!isPlainObject(step) || !fieldsOk(step["fields"])) return false;
+    }
+  }
+  const sc = es["state_checks"];
+  if (sc !== undefined) {
+    if (!Array.isArray(sc)) return false;
+    for (const c of sc) if (!isPlainObject(c) || !fieldsOk(c["fields"])) return false;
+  }
+  return true;
+}
+
+function allReferenceFieldsKnown(scenarios: unknown): boolean {
+  if (!Array.isArray(scenarios)) return false;
+  for (const s of scenarios) {
+    if (!isPlainObject(s) || !unitFieldsKnown(s)) return false;
+    const vs = s["variants"];
+    if (vs !== undefined) {
+      if (!Array.isArray(vs)) return false;
+      for (const v of vs) if (!isPlainObject(v) || !unitFieldsKnown(v)) return false;
+    }
+  }
+  return true;
+}
+
 function stringList(v: unknown): string[] | undefined {
   if (!Array.isArray(v) || !v.every(isStr)) return undefined;
   const list = v as string[];
@@ -98,6 +139,7 @@ export function parseGroundTruth(raw: unknown, readAuthoringStatus: (meta: { [k:
   if (nd === undefined) return bad("non_deterministic_fields");
   if (scenarioIds === undefined) return bad("scenarios");
   if (boundaryIds === undefined) return bad("boundary_cases");
+  if (!allReferenceFieldsKnown(raw["scenarios"])) return bad("unknown_matcher");
   const authoringStatus = readAuthoringStatus(meta);
   return { state: "ok", value: { scenarioIds, boundaryIds, nonDeterministicFields: nd, authoringStatus } };
 }
