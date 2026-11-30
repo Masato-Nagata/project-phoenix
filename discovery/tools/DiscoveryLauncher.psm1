@@ -432,7 +432,7 @@ function Get-ContainerState {
     try {
         $r = Invoke-DockerCli -Arguments @('inspect', '--format', '{{.State.Running}}', $Container)
         if ($r.ExitCode -ne 0) {
-            if (([string]$r.Error) -cmatch ('(?m)\bNo such (object|container): ' + [regex]::Escape($Container) + '\s*$')) { return 'absent' }
+            if (([string]$r.Error) -cmatch ('(?m)\b(?i:no such (?:object|container)): ' + [regex]::Escape($Container) + '\s*$')) { return 'absent' }
             return 'unknown'
         }
         switch -CaseSensitive (([string]$r.Output).Trim()) { 'true' { return 'running' } 'false' { return 'stopped' } default { return 'unknown' } }

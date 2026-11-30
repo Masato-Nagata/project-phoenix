@@ -351,5 +351,39 @@ Invoke-TestMain {
     $f = Install-Fake $root; $n = New-RunningContainer $f
     $sT = Get-ContainerState -Container $n; $f.State.Containers[$n].Running = $false; $sF = Get-ContainerState -Container $n
     Test-Case 'lowercase true and false keep their meaning (running, stopped) after the case-sensitive reading' ($sT -ceq 'running' -and $sF -ceq 'stopped')
+    # ---- (M4-2C3b1) the absence message of real Docker 29.9.2 is lowercase: `error: no such object: <name>`. Only the phrase is read case-insensitively; the name stays exact and case-sensitive.
+    $absName = 'phx-abnormal-Case1'; $absId = ('0' * 52) + 'ee978b65853f'
+    $absRows = @(
+        @{ L = 'real lowercase object (no trailing newline)'; Asked = $absName; Err = "error: no such object: $absName"; Want = 'absent' },
+        @{ L = 'real lowercase object (trailing newline)'; Asked = $absName; Err = "error: no such object: $absName`n"; Want = 'absent' },
+        @{ L = 'existing capitalized object'; Asked = $absName; Err = "Error: No such object: $absName"; Want = 'absent' },
+        @{ L = 'capitalized container'; Asked = $absName; Err = "Error: No such container: $absName"; Want = 'absent' },
+        @{ L = 'lowercase container'; Asked = $absName; Err = "error: no such container: $absName"; Want = 'absent' },
+        @{ L = 'exact ID'; Asked = $absId; Err = "error: no such object: $absId"; Want = 'absent' },
+        @{ L = 'another name'; Asked = $absName; Err = 'error: no such object: someone-else'; Want = 'unknown' },
+        @{ L = 'name with an extra suffix'; Asked = $absName; Err = "error: no such object: ${absName}x"; Want = 'unknown' },
+        @{ L = 'name with an extra prefix'; Asked = $absName; Err = "error: no such object: x$absName"; Want = 'unknown' },
+        @{ L = 'name differing only in case'; Asked = $absName; Err = 'error: no such object: phx-abnormal-case1'; Want = 'unknown' },
+        @{ L = 'ID differing only in case'; Asked = $absId; Err = ('error: no such object: ' + $absId.ToUpperInvariant()); Want = 'unknown' },
+        @{ L = 'daemon failure'; Asked = $absName; Err = 'error during connect: Cannot connect to the Docker daemon. Is the docker daemon running?'; Want = 'unknown' },
+        @{ L = 'ambiguous text'; Asked = $absName; Err = "error: something about $absName"; Want = 'unknown' }
+    )
+    $absGot = foreach ($row in $absRows) {
+        $e = $row.Err
+        Set-DockerCliInvoker -Invoker ({ param($a, $cap) [pscustomobject]@{ ExitCode = 1; Output = ''; Error = $e } }.GetNewClosure())
+        "$($row.L)=$(Get-ContainerState -Container $row.Asked)"
+    }
+    $absWant = foreach ($row in $absRows) { "$($row.L)=$($row.Want)" }
+    Test-Case 'absence reading (real Docker 29.9.2 text): the phrase is case-insensitive; the exact name or ID gives absent; another name, a prefix or suffix, a case-only difference, a daemon failure, and ambiguous text stay unknown' (($absGot -join '|') -ceq ($absWant -join '|')) (($absGot | Where-Object { $absWant -cnotcontains $_ }) -join '; ')
+    # a zero exit code with the absence text is not an absence (the non-zero exit condition stays)
+    Set-DockerCliInvoker -Invoker ({ param($a, $cap) [pscustomobject]@{ ExitCode = 0; Output = ''; Error = "error: no such object: $absName" } }.GetNewClosure())
+    Test-Case 'absence text with exit code 0 is not absent (empty answer is unknown)' ((Get-ContainerState -Container $absName) -ceq 'unknown')
+    # the real lowercase text confirms an absent container for Stop-ContainerConfirmed with neither stop nor kill; a different name keeps the safe side (stop and kill tried, not confirmed)
+    $absRes = foreach ($case in @(@{ L = 'real'; Err = "error: no such object: $absName" }, @{ L = 'other'; Err = 'error: no such object: someone-else' })) {
+        $e = $case.Err; $calls = [System.Collections.Generic.List[string]]::new()
+        Set-DockerCliInvoker -Invoker ({ param($a, $cap) [void]$calls.Add(($a -join ' ')); if ($a[0] -eq 'inspect') { [pscustomobject]@{ ExitCode = 1; Output = ''; Error = $e } } else { [pscustomobject]@{ ExitCode = 0; Output = ''; Error = '' } } }.GetNewClosure())
+        "$($case.L)=$(Stop-ContainerConfirmed -Container $absName)/stop=$(@($calls | Where-Object { $_ -like 'stop*' }).Count)/kill=$(@($calls | Where-Object { $_ -like 'kill*' }).Count)"
+    }
+    Test-Case 'Stop-ContainerConfirmed: the real lowercase absence text is a confirmed stop with no stop and no kill; an absence text for another name is not confirmed (stop and kill tried)' (($absRes -join ',') -ceq 'real=True/stop=0/kill=0,other=False/stop=1/kill=1') ($absRes -join ',')
     Write-Host 'NOT MEASURED: the 10-second stop of R24.12, the real `docker stop` / `docker kill` time, and the refusal of a real `docker volume rm` are real-Docker measurements (task 4.18, 2.27, 4.19). The cases above prove the order and the decisions with the fake only.' -ForegroundColor Yellow
 }
