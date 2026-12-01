@@ -1,0 +1,9 @@
+*
+!package.json
+!dist
+!dist/**
+**/node_modules
+**/*.map
+**/*.d.ts
+**/*.ts
+**/test
