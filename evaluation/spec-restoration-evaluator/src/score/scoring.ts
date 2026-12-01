@@ -23,12 +23,17 @@ export type EvidenceStatus = "absent" | "supported" | "contradicted" | "mixed";
 export type ApprovalStatus = "none" | "approved" | "rejected" | "needs_changes";
 export interface EvidenceItem { id: string; kind: "source" | "experiment"; outcome: "supports" | "contradicts" | "inconclusive" }
 export interface ClaimFacts { claimRevisionId: string; origin: Origin; evidence: readonly EvidenceItem[]; approval: ApprovalStatus }
-export interface RefStep { status: number; fields: readonly { path: string; value: Json }[] }
+/** A reference field. `absent` is an observation of its own: the observed response had no value at the path (never null). */
+export type RefField = { path: string; value: Json } | { path: string; absent: true };
+/** `stepIndex` is the position in the full recorded step list (setup steps included); it defaults to the position in `steps`. */
+export interface RefStep { status: number; fields: readonly RefField[]; stepIndex?: number }
 export type AxisAReference = { kind: "absent" } | { kind: "present"; steps: readonly RefStep[] };
 export interface ScoringUnit {
   unitId: string;
   unitKind: "scenario" | "boundary_case";
   requestInputs: Json | undefined;
+  /** Number of recorded steps (setup included). It resolves the step `last`. Defaults to the number of axis B reference steps. */
+  recordedStepCount?: number;
   limitation?: LimitationCode;
   /** Observed legacy behavior of the Conformance_Baseline. Values are literals. */
   axisA: AxisAReference;
@@ -48,7 +53,7 @@ export interface ScoringInput {
 
 export type ScoringRefusalCode =
   | "bad_mask_path" | "duplicate_unit" | "duplicate_claim_facts" | "claim_facts_missing" | "claim_facts_unknown" | "duplicate_evidence"
-  | "empty_reference" | "unknown_matcher" | "bad_limitation" | "bad_divergence" | "no_units";
+  | "empty_reference" | "absent_in_axis_b" | "unknown_matcher" | "bad_limitation" | "bad_divergence" | "no_units";
 export interface ScoringRefusal { code: ScoringRefusalCode; id?: string }
 export type ScoringOutcome = { status: "refused"; errors: ScoringRefusal[] } | { status: "scored"; report: Report; reportJson: string };
 
@@ -120,12 +125,13 @@ function scoreAgainst(pred: Prediction, steps: readonly RefStep[], patterns: rea
   const byStep = new Map<number, PredictedStep>(pred.steps.map((s) => [s.step, s]));
   for (let i = 0; i < steps.length; i++) {
     const ref = steps[i] as RefStep;
-    const ps = byStep.get(i);
+    const ps = byStep.get(ref.stepIndex ?? i);
     const st = ps?.status;
     if (st === undefined || st.state !== "value" || st.value !== ref.status) ok = false;
     for (const f of ref.fields) {
       const pf = ps?.fields.find((x) => x.path === f.path);
       const present = pf !== undefined && pf.result.state === "value";
+      if ("absent" in f) { if (pf !== undefined) ok = false; continue; }
       if (pf !== undefined && pf.result.state === "conflicting") { ok = false; continue; }
       const value = present ? (pf.result as { state: "value"; value: number | string | boolean | null }).value : undefined;
       if (isMasked(f.path, patterns)) { if (!present) ok = false; continue; }
@@ -154,8 +160,13 @@ function validate(input: ScoringInput): { errors: ScoringRefusal[]; patterns: Ma
     if (ids.has(u.unitId)) errors.push({ code: "duplicate_unit", id: u.unitId });
     ids.add(u.unitId);
     if (u.limitation !== undefined && u.limitation !== "fixture_not_reproducible" && u.limitation !== "unsupported_request_form") errors.push({ code: "bad_limitation", id: u.unitId });
-    if (u.axisB.steps.length === 0 || (u.axisA.kind === "present" && u.axisA.steps.length === 0)) errors.push({ code: "empty_reference", id: u.unitId });
-    for (const s of u.axisB.steps) for (const f of s.fields) if (!classifyReference(f.value, true).ok) errors.push({ code: "unknown_matcher", id: u.unitId });
+    // An empty reference is allowed only for a limited boundary case: it has no response step and its reference is never read.
+    const emptyOk = u.unitKind === "boundary_case" && u.limitation !== undefined;
+    if ((u.axisB.steps.length === 0 && !emptyOk) || (u.axisA.kind === "present" && u.axisA.steps.length === 0 && !emptyOk)) errors.push({ code: "empty_reference", id: u.unitId });
+    for (const s of u.axisB.steps) for (const f of s.fields) {
+      if ("absent" in f) errors.push({ code: "absent_in_axis_b", id: u.unitId });
+      else if (!classifyReference(f.value, true).ok) errors.push({ code: "unknown_matcher", id: u.unitId });
+    }
     if (u.approvedDivergenceDecisionId !== undefined && u.approvedDivergenceDecisionId.length === 0) errors.push({ code: "bad_divergence", id: u.unitId });
   }
   const facts = new Map<string, ClaimFacts>();
@@ -194,7 +205,7 @@ export function scoreUnits(input: ScoringInput): ScoringOutcome {
   };
   for (const u of units) {
     // One Prediction per unit; both axes read the same object (R14.7). The step "last" is resolved against the axis B reference.
-    const pred = derivePrediction(input.hypothesis, u.requestInputs, u.axisB.steps.length);
+    const pred = derivePrediction(input.hypothesis, u.requestInputs, u.recordedStepCount ?? u.axisB.steps.length);
     const hasApplying = pred.applying.length > 0;
     const scoreAxis = (kind: "A" | "B"): { score: Score; reasonCode?: ReasonCode } => {
       if (kind === "A" && u.axisA.kind === "absent") return { score: "baseline_not_covered" };

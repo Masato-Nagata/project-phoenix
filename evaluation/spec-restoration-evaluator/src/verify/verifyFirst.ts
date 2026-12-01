@@ -1,6 +1,7 @@
 // Verify-first orchestration (task 5.2; R13.2, R13.4 to R13.7, R13.13, R14.11, C10). Nothing is scored here.
 // A refusal carries one error per problem. Missing, malformed, unverifiable or inconsistent input is never success.
 import type { EvaluatorConfig } from "../config.js";
+import type { Json } from "../json.js";
 import { isIncomingPath, joinPath, type ReadOnlyFs } from "./fsPort.js";
 import { verifyApprovalStore, type ApprovalVerification } from "./approvalChain.js";
 import { verifyRun } from "./runVerify.js";
@@ -34,7 +35,7 @@ export interface InputViews {
 }
 
 export type VerifyFirstOutcome =
-  | { status: "verified"; manifestSha256: string; approval: ApprovalVerification }
+  | { status: "verified"; manifestSha256: string; approval: ApprovalVerification; manifest: { [k: string]: Json } }
   | { status: "refused"; errors: RefusalError[] };
 
 const APPROVALS_FILE = "approvals.jsonl";
@@ -85,7 +86,7 @@ export async function verifyFirst(cfg: EvaluatorConfig, fs: ReadOnlyFs, views: I
   errors.push(...checkInputConsistency(views, approvedStatus));
 
   if (errors.length > 0 || !run.ok || approval === undefined) return { status: "refused", errors };
-  return { status: "verified", manifestSha256: run.manifestSha256, approval };
+  return { status: "verified", manifestSha256: run.manifestSha256, approval, manifest: run.manifest };
 }
 
 /** Exit code policy (R13.4): zero only when verification succeeded. Scoring (5.5+) adds its own condition. */

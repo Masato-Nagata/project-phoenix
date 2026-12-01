@@ -3,6 +3,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { ADAPTER_REL_PATH, writeApiViolations } from "./independenceRules.js";
 
 const srcDir = new URL("../src", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
 
@@ -44,11 +45,15 @@ describe("evaluator source independence", () => {
     const forbidden = /child_process|node:net|node:http|node:https|node:dgram|node:dns|node:tls|worker_threads|\bfetch\s*\(|XMLHttpRequest|WebSocket|docker/i;
     for (const f of files) expect(forbidden.test(f.text), f.p).toBe(false);
   });
-  it("uses no write operation of the file system", () => {
-    const writes = /writeFile|appendFile|\bmkdir|\brm\(|\brmdir|unlink|rename\(|createWriteStream|copyFile|truncate|chmod|symlink/;
-    for (const f of files) expect(writes.test(f.text), f.p).toBe(false);
-  });
-  it("names no runtime package and no protected evaluation path", () => {
+  it("uses no write operation of the file system, except the one output adapter with its one API", () => {
+    for (const f of files) {
+      const rel = f.p.slice(srcDir.length + 1).replace(/\\/g, "/");
+      expect(writeApiViolations(rel, f.text), f.p).toEqual([]);
+    }
+    // the exception is real: the adapter exists and is the only file that names the allowed API
+    const withApi = files.filter((f) => /writeFile/.test(f.text.replace(/\/\/.*$/gm, ""))).map((f) => f.p.slice(srcDir.length + 1).replace(/\\/g, "/"));
+    expect(withApi).toEqual([ADAPTER_REL_PATH]);
+  });  it("names no runtime package and no protected evaluation path", () => {
     for (const f of files) {
       expect(/@phoenix\/|packages\/(analyzer|ai-client|verifier|discovery-loop)|ground-truth|discovery\/(runs|approvals)/.test(f.text.replace(/\/\/.*$/gm, "")), f.p).toBe(false);
     }
