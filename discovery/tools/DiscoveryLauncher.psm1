@@ -21,6 +21,8 @@ $script:RunLockRelativePath = 'discovery/locks/discovery-run.lock'
 $script:ScopeNote = 'Mutual exclusion scope: one host and one Windows logon session only (Local\ mutex namespace). Exclusion across logon sessions, users, or hosts is NOT guaranteed (residual risk, status unresolved).'
 $script:Utf8 = [System.Text.UTF8Encoding]::new($false)
 $script:RuntimeImage = 'phoenix/discovery-runtime:m4'
+# Demo-Sprint S1 (R21.22): the only other Runtime image a Run may use. The input is a tag identifier, never an image name.
+$script:RuntimeImageDemoD2 = 'phoenix/discovery-runtime:demo-d2'
 $script:ProbeImage = 'phoenix/discovery-toolchain:m0'
 # The pinned base image of the toolchain (infra/discovery/toolchain.Dockerfile, FROM line). A test checks that both agree.
 $script:HelperImage = 'docker.io/library/node:26.13.0-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072'
@@ -578,21 +580,40 @@ function Get-MountInspection {
 }
 
 # ---------------------------------------------------------------------------------------------------------------------
+# Demo-Sprint S1: the strict tag check. Exactly the two strings m4 and demo-d2 (case-sensitive comparison, no trimming, no pattern, no
+# dictionary lookup); anything else, including $null, an empty string, a non-string, or a name with a registry, a path, or a digest, is refused.
+function Resolve-RuntimeImageTag {
+    param($Tag)
+    if ($Tag -is [string]) {
+        if ($Tag -ceq 'm4') { return [pscustomobject]@{ Ok = $true; Image = $script:RuntimeImage } }
+        if ($Tag -ceq 'demo-d2') { return [pscustomobject]@{ Ok = $true; Image = $script:RuntimeImageDemoD2 } }
+    }
+    [pscustomobject]@{ Ok = $false; Image = $null }
+}
+
 # The start gate (no side effect). Approval: the latest override-apply record is approved and the store verifies (R18.20; a backstop,
 # not a replacement for the procedure). Lease timing: a valid measurement record for these settings and this Docker server version.
 function Test-LaunchGate {
     [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][ValidateSet('run', 'probe')][string]$Profile, [string]$ApprovalStorePath, [string]$LeaseTimingPath)
+    param([Parameter(Mandatory)][string]$RepoRoot, [Parameter(Mandatory)][ValidateSet('run', 'probe')][string]$Profile, [string]$ApprovalStorePath, [string]$LeaseTimingPath, $RuntimeImageTag)
     if (-not $ApprovalStorePath) { $ApprovalStorePath = Join-Path $RepoRoot 'discovery/approvals/approvals.jsonl' }
     if (-not $LeaseTimingPath) { $LeaseTimingPath = Join-Path $RepoRoot 'discovery/config/lease-timing.json' }
     $refuse = { param($code, $detail) [pscustomobject]@{ Ok = $false; Code = $code; Detail = $detail; Timing = $null; ImageDigest = $null; Gate = $null } }
+    # Demo-Sprint S1: an explicitly given tag is checked first (case-sensitive, exactly m4 or demo-d2), before any Docker call. Not given: the m4 default.
+    $runtimeImageName = $script:RuntimeImage
+    if ($PSBoundParameters.ContainsKey('RuntimeImageTag')) {
+        if ($Profile -eq 'probe') { return (& $refuse 'runtime_image_tag_with_probe' 'a probe takes no runtime image tag') }
+        $rtag = Resolve-RuntimeImageTag -Tag $RuntimeImageTag
+        if (-not $rtag.Ok) { return (& $refuse 'runtime_image_tag_invalid' 'the tag is not exactly m4 or demo-d2') }
+        $runtimeImageName = $rtag.Image
+    }
     $gate = Get-ApprovalGateStatus -StorePath $ApprovalStorePath -GateId 'override-apply'
     if ($gate.Status -ne 'approved') { return (& $refuse 'override_apply_not_approved' "gate status: $($gate.Status); $($gate.Error)") }
     $server = (Invoke-DockerCli -Arguments @('version', '--format', '{{.Server.Version}}')).Output.Trim()
     $settings = Get-LeaseSettings
     $timing = Test-LeaseTimingRecord -Path $LeaseTimingPath -Settings $settings -DockerServerVersion $server
     if (-not $timing.Ok) { return (& $refuse $timing.Code ($timing.Problems -join ',')) }
-    $image = if ($Profile -eq 'probe') { $script:ProbeImage } else { $script:RuntimeImage }
+    $image = if ($Profile -eq 'probe') { $script:ProbeImage } else { $runtimeImageName }
     $img = Invoke-DockerCli -Arguments @('image', 'inspect', '--format', '{{.Id}}', $image)
     if ($img.ExitCode -ne 0 -or $img.Output.Trim() -cnotmatch '^sha256:[0-9a-f]{64}$') { return (& $refuse $(if ($Profile -eq 'probe') { 'probe_image_missing' } else { 'runtime_image_missing' }) $image) }
     [pscustomobject]@{ Ok = $true; Code = $null; Detail = $null; Timing = $timing; ImageDigest = $img.Output.Trim(); Gate = $gate }
@@ -1054,6 +1075,7 @@ function Invoke-DiscoveryStart {
         [string]$ApprovalStorePath,
         [string]$LeaseTimingPath,
         [AllowEmptyString()][AllowNull()][string]$AuditConfig,
+        $RuntimeImageTag,
         [scriptblock]$Log = { param($m) Write-Host $m }
     )
     & $Log $script:ScopeNote
@@ -1068,8 +1090,17 @@ function Invoke-DiscoveryStart {
         if ($AuditConfig -cne 'fixture') { & $Log 'refused: audit_config_invalid'; return (& $result 2 'audit_config_invalid') }
     }
 
+    # (0b) Demo-Sprint S1: a given -RuntimeImageTag (even an empty one, even m4) is refused with a probe, and must be exactly m4 or demo-d2 (case-sensitive);
+    # not given means the m4 default. Refused before any Docker call, lock, volume, or file.
+    $gateTag = @{}
+    if ($PSBoundParameters.ContainsKey('RuntimeImageTag')) {
+        if ($Profile -eq 'probe') { & $Log 'refused: runtime_image_tag_with_probe'; return (& $result 2 'runtime_image_tag_with_probe') }
+        if (-not (Resolve-RuntimeImageTag -Tag $RuntimeImageTag).Ok) { & $Log 'refused: runtime_image_tag_invalid'; return (& $result 2 'runtime_image_tag_invalid') }
+        $gateTag['RuntimeImageTag'] = $RuntimeImageTag
+    }
+
     # (1)
-    $gate = Test-LaunchGate -RepoRoot $RepoRoot -Profile $Profile -ApprovalStorePath $ApprovalStorePath -LeaseTimingPath $LeaseTimingPath
+    $gate = Test-LaunchGate -RepoRoot $RepoRoot -Profile $Profile -ApprovalStorePath $ApprovalStorePath -LeaseTimingPath $LeaseTimingPath @gateTag
     if (-not $gate.Ok) { & $Log "refused: $($gate.Code) ($($gate.Detail))"; return (& $result 2 $gate.Code) }
     if (-not (Test-PropagationDelayValue -Value $gate.Timing.D)) { & $Log 'refused: lease_timing_d_invalid'; return (& $result 2 'lease_timing_d_invalid') }
 

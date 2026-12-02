@@ -236,7 +236,7 @@ Invoke-TestMain {
     $ast = [System.Management.Automation.Language.Parser]::ParseFile($entry, [ref]$tokens, [ref]$errors)
     $params = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath })
     $entryText = Get-Content -Raw -LiteralPath $entry
-    Test-Case 'static: the entry point declares only -Probe and -AuditConfig (no parameter for the mutex name or the lock path)' (($params -join ',') -ceq 'Probe,AuditConfig' -and $errors.Count -eq 0) ($params -join ',')
+    Test-Case 'static: the entry point declares only -Probe, -AuditConfig and -RuntimeImageTag (no parameter for the mutex name or the lock path)' (($params -join ',') -ceq 'Probe,AuditConfig,RuntimeImageTag' -and $errors.Count -eq 0) ($params -join ',')
     Test-Case 'static: the entry point contains the exact mutex constant and the exact lock path' ($entryText.Contains("-MutexName '$realMutex'") -and $entryText.Contains("'discovery/locks/discovery-run.lock'"))
     Test-Case 'static: the entry point reads no environment variable and installs no test hook' (-not ($entryText -match '\$env:|Set-DockerCliInvoker|Set-LauncherTimeHooks'))
     $toolText = @{}; foreach ($t in Get-ChildItem -LiteralPath $script:ToolsDir -File -Include *.ps1, *.psm1 -Recurse) { $toolText[$t.Name] = Get-Content -Raw -LiteralPath $t.FullName }
@@ -1340,6 +1340,86 @@ public static class PhoenixTestAbandon {
     $lt = [IO.File]::ReadAllText((Join-Path $script:ToolsDir 'DiscoveryLauncher.psm1'))
     $storeSrc = [regex]::Match($lt, '(?s)public static class UnstoppedRunRetention.*?\n    \}').Value
     Test-Case 'C2 retention (static): the store is add-only (TryAdd; no TryRemove, Clear, indexer write, or release function), it is filled at exactly one place under "container exists and stop not confirmed", and no retained content is logged' ($storeSrc.Contains('Held.TryAdd(runId, resources)') -and -not ($storeSrc -match 'TryRemove|Clear\(|TryUpdate|Held\[') -and [regex]::Matches($lt, 'Save-UnstoppedRunResources -RunId').Count -eq 1 -and $lt.Contains('if ($null -ne $container -and -not $stopConfirmed -and $null -ne $runId) {') -and -not ($lt -match 'Remove-UnstoppedRun|Clear-UnstoppedRun|Release-UnstoppedRun') -and ((@((Get-Module DiscoveryLauncher).ExportedFunctions.Keys | Where-Object { $_ -like '*Unstopped*' } | Sort-Object)) -join ',') -ceq 'Get-UnstoppedRunRetainedCount,Test-UnstoppedRunRetained')
+    # ---------------------------------------------------------------- Demo-Sprint S1: -RuntimeImageTag (obtained under the provisional transition, R21.22)
+    # Added tests only; no existing test is changed by this block. Fake container CLI only. m4 and demo-d2 get different image IDs in the fake.
+    $s1M4 = 'sha256:' + ('2' * 64); $s1Demo = 'sha256:' + ('4' * 64); $s1MImg = 'phoenix/discovery-runtime:m4'; $s1DImg = 'phoenix/discovery-runtime:demo-d2'
+    $s1Start = {
+        param($Root, $Profile, $Tag, [switch]$NoTag)
+        $x = @{}; if ($Profile -eq 'run') { $x['AuditConfig'] = 'fixture' }; if (-not $NoTag) { $x['RuntimeImageTag'] = $Tag }
+        Invoke-DiscoveryStart -RepoRoot $Root -Profile $Profile -MutexName (New-TestMutexName) -LockPath (Join-Path $Root 'discovery/locks/discovery-run.lock') -Log $quiet @x
+    }
+    $s1New = { $r = New-TestRepo; $f = Install-Fake $r; $f.State.Images[$s1DImg] = $s1Demo; , @($r, $f) }
+
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $g = Test-LaunchGate -RepoRoot $root -Profile 'run'; $ci = @($fake.State.Calls | Where-Object { $_ -like 'image inspect*' })
+    Test-Case 'S1 default: without -RuntimeImageTag the gate inspects exactly the m4 image (never demo-d2) and returns its ID' ($g.Ok -and $g.ImageDigest -ceq $s1M4 -and $ci.Count -eq 1 -and $ci[0].EndsWith(" $s1MImg")) ($ci -join '|')
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $g = Test-LaunchGate -RepoRoot $root -Profile 'run' -RuntimeImageTag 'm4'; $ci = @($fake.State.Calls | Where-Object { $_ -like 'image inspect*' })
+    Test-Case 'S1 explicit m4: the gate inspects exactly the m4 image and returns the m4 ID, not the demo-d2 ID' ($g.Ok -and $g.ImageDigest -ceq $s1M4 -and $g.ImageDigest -cne $s1Demo -and $ci.Count -eq 1 -and $ci[0].EndsWith(" $s1MImg")) ($ci -join '|')
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $g = Test-LaunchGate -RepoRoot $root -Profile 'run' -RuntimeImageTag 'demo-d2'; $ci = @($fake.State.Calls | Where-Object { $_ -like 'image inspect*' })
+    Test-Case 'S1 demo-d2: the gate inspects exactly phoenix/discovery-runtime:demo-d2 (never m4) and returns the demo-d2 ID, not the m4 ID' ($g.Ok -and $g.ImageDigest -ceq $s1Demo -and $g.ImageDigest -cne $s1M4 -and $ci.Count -eq 1 -and $ci[0].EndsWith(" $s1DImg")) ($ci -join '|')
+
+    $s1Bad = @('', ' ', '  ', 'M4', 'Demo-D2', 'DEMO-D2', 'demo-d2 ', ' demo-d2', "demo-d2`n", "m4`r`n", "m4`t", 'latest', 'm5', 'demo-d1', 'm4;x', 'm4 && x', 'm4|x', '$(x)', ':m4', '../m4', 'docker.io/library/x:y', 'registry.example/phoenix/discovery-runtime:m4',
+        'phoenix/discovery-runtime:m4', 'phoenix/discovery-runtime:demo-d2', ('demo-d2@sha256:' + ('a' * 64)), ('sha256:' + ('4' * 64)), $null, 5, @('m4'), @('m4', 'demo-d2'))
+    $s1BadFail = [System.Collections.Generic.List[string]]::new()
+    foreach ($v in $s1Bad) {
+        $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+        $r = & $s1Start $root 'run' $v
+        $n1 = $fake.State.Calls.Count; $fx = Get-SideEffects -Fake $fake -Root $root
+        $g = Test-LaunchGate -RepoRoot $root -Profile 'run' -RuntimeImageTag $v
+        $n2 = $fake.State.Calls.Count
+        if (-not ($r.ExitCode -eq 2 -and $r.Code -ceq 'runtime_image_tag_invalid' -and $n1 -eq 0 -and (Test-NoSideEffects $fx) -and -not $g.Ok -and $g.Code -ceq 'runtime_image_tag_invalid' -and $n2 -eq 0)) { $s1BadFail.Add(('[' + (($v | Out-String).Trim() -replace '\s+', ' ') + ']: ' + $r.Code + '/' + $r.ExitCode + ' calls=' + $n1 + '/' + $n2)) }
+    }
+    Test-Case "S1 invalid tags: $($s1Bad.Count) values (empty, blank, upper or mixed case, padded, newline, injection text, registry or path names, a digest, null, a number, arrays) are refused by Invoke-DiscoveryStart (module direct call) and by Test-LaunchGate with runtime_image_tag_invalid, exit 2, with ZERO Docker calls and no volume, container, lease, or Run" ($s1BadFail.Count -eq 0) ($s1BadFail -join '; ')
+    $probeFail = [System.Collections.Generic.List[string]]::new()
+    foreach ($v in @('m4', 'demo-d2', '')) {
+        $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+        $r = & $s1Start $root 'probe' $v; $n1 = $fake.State.Calls.Count
+        $g = Test-LaunchGate -RepoRoot $root -Profile 'probe' -RuntimeImageTag $v; $n2 = $fake.State.Calls.Count
+        if (-not ($r.ExitCode -eq 2 -and $r.Code -ceq 'runtime_image_tag_with_probe' -and $n1 -eq 0 -and -not $g.Ok -and $g.Code -ceq 'runtime_image_tag_with_probe' -and $n2 -eq 0)) { $probeFail.Add("[$v]: $($r.Code)/$($r.ExitCode) calls=$n1/$n2") }
+    }
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $gp = Test-LaunchGate -RepoRoot $root -Profile 'probe'
+    Test-Case 'S1 probe: an explicit -RuntimeImageTag (m4, demo-d2, or empty) is refused with a probe (runtime_image_tag_with_probe, exit 2, zero Docker calls); a probe without it still passes the gate with the toolchain image' ($probeFail.Count -eq 0 -and $gp.Ok -and $gp.ImageDigest -ceq ('sha256:' + ('1' * 64))) ($probeFail -join '; ')
+
+    $root = New-TestRepo; $fake = Install-Fake $root
+    $r = & $s1Start $root 'run' 'demo-d2'; $ci = @($fake.State.Calls | Where-Object { $_ -like 'image inspect*' }); $fx = Get-SideEffects -Fake $fake -Root $root
+    Test-Case 'S1 missing image: demo-d2 not present gives runtime_image_missing (exit 2); only the demo-d2 image was inspected; no volume, container, lease, or Run; no pull' ($r.ExitCode -eq 2 -and $r.Code -ceq 'runtime_image_missing' -and $ci.Count -eq 1 -and $ci[0].EndsWith(" $s1DImg") -and (Test-NoSideEffects $fx) -and @($fake.State.Calls | Where-Object { $_ -like 'pull *' }).Count -eq 0) "$($r.Code) $($ci -join '|')"
+
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $fake.State.OnStart = { param($name, $s) $c = $s.Containers[$name]; $vol = ($c.Mounts | Where-Object { $_.Destination -eq '/run/out' }).Source; [void](New-TestSealedRun -Dir $s.Volumes[$vol]) }
+    $res = & $s1Start $root 'run' 'demo-d2'
+    $cc = @($fake.State.Calls | Where-Object { $_ -like 'create *' }); $rr = Get-C2Record $root $res.RunId
+    Test-Case 'S1 create: a Run with demo-d2 creates its container from the image ID of the gate with --pull never (never a tag), and the record shows the gate ID, the created container ID, and match true; the m4 ID is not used' ($res.ExitCode -eq 0 -and $res.Code -ceq 'complete' -and $cc.Count -eq 1 -and $cc[0].EndsWith(" --pull never $s1Demo") -and -not $cc[0].Contains('discovery-runtime') -and -not $cc[0].Contains($s1M4) -and @($fake.State.Calls | Where-Object { $_ -like 'pull *' }).Count -eq 0 -and $null -ne $rr -and $rr.Rec['imageDigest'] -ceq $s1Demo -and $rr.Rec['runtimeImage']['gateImageId'] -ceq $s1Demo -and $rr.Rec['runtimeImage']['createdContainerImageId'] -ceq $s1Demo -and $rr.Rec['runtimeImage']['match'] -eq $true) "$($res.Code) $($cc -join '|')"
+
+    $s1 = & $s1New; $root = $s1[0]; $fake = $s1[1]
+    $fake.State.ImageOverride = 'sha256:' + ('3' * 64)
+    $res = & $s1Start $root 'run' 'demo-d2'; $rr = Get-C2Record $root $res.RunId
+    Test-Case 'S1 mismatch: with demo-d2 a created container that has another image ID is refused (runtime_image_mismatch, exit 3), nothing is started, and the record says match false' ($res.ExitCode -eq 3 -and $res.Code -ceq 'runtime_image_mismatch' -and @($fake.State.Calls | Where-Object { $_ -like 'start *' }).Count -eq 0 -and $null -ne $rr -and $rr.Rec['runtimeImage']['match'] -eq $false) "$($res.Code)/$($res.ExitCode)"
+
+    $root = New-TestRepo -NoApproval; $fake = Install-Fake $root; $fake.State.Images[$s1DImg] = $s1Demo
+    $r1 = & $s1Start $root 'run' 'demo-d2'; $fx1 = Get-SideEffects -Fake $fake -Root $root; $imgCalls1 = @($fake.State.Calls | Where-Object { $_ -like 'image inspect*' }).Count
+    $root = New-TestRepo -NoTiming; $fake2 = Install-Fake $root; $fake2.State.Images[$s1DImg] = $s1Demo
+    $r2 = & $s1Start $root 'run' 'demo-d2'; $fx2 = Get-SideEffects -Fake $fake2 -Root $root; $imgCalls2 = @($fake2.State.Calls | Where-Object { $_ -like 'image inspect*' }).Count
+    $s1 = & $s1New; $root = $s1[0]; $fake3 = $s1[1]
+    $fake3.State.ExtraMount = [ordered]@{ Type = 'bind'; Source = 'C:\other'; Destination = '/other'; RW = $false }
+    $r3 = & $s1Start $root 'run' 'demo-d2'
+    Test-Case 'S1 gates stay in force with demo-d2: no approval is refused (override_apply_not_approved, exit 2), no lease-timing record is refused (exit 2, not a tag code), neither inspects an image or creates anything; an extra mount is refused (mount_inspection_failed, exit 3) with no start' ($r1.ExitCode -eq 2 -and $r1.Code -ceq 'override_apply_not_approved' -and $imgCalls1 -eq 0 -and (Test-NoSideEffects $fx1) -and $r2.ExitCode -eq 2 -and $r2.Code -cnotlike 'runtime_image*' -and $imgCalls2 -eq 0 -and (Test-NoSideEffects $fx2) -and $r3.ExitCode -eq 3 -and $r3.Code -ceq 'mount_inspection_failed' -and @($fake3.State.Calls | Where-Object { $_ -like 'start *' }).Count -eq 0) "$($r1.Code) $($r2.Code) $($r3.Code)"
+
+    $gc = Get-LauncherConstants
+    Test-Case 'S1 constants: Get-LauncherConstants still reports the m4 image as RuntimeImage and shows nothing of demo-d2 or of a tag' ($gc.RuntimeImage -ceq $s1MImg -and -not ((ConvertTo-Json -InputObject $gc -Depth 4 -Compress) -match 'demo-d2') -and (@($gc.PSObject.Properties.Name) -join ',') -cnotmatch 'Demo|Tag')
+    $s1Mod = [IO.File]::ReadAllText((Join-Path $script:ToolsDir 'DiscoveryLauncher.psm1'))
+    $s1Res = [regex]::Match($s1Mod, '(?s)function Resolve-RuntimeImageTag \{.*?\n\}').Value
+    $s1Def = (Get-Command Invoke-DiscoveryStart).Definition
+    $iAud1 = $s1Def.IndexOf("`$AuditConfig -cne 'fixture'"); $iTag1 = $s1Def.IndexOf("'runtime_image_tag_invalid'"); $iGate1 = $s1Def.IndexOf('Test-LaunchGate -RepoRoot')
+    Test-Case 'S1 static (module): the tag is compared with -ceq only (two comparisons; no -eq, -ne, -match, -like, -in, switch, trim, case change, or lookup table); the module names exactly two runtime image literals in code; in Invoke-DiscoveryStart the tag check comes after the audit configuration check and before the gate' ($s1Res.Length -gt 0 -and [regex]::Matches($s1Res, '-ceq').Count -eq 2 -and -not ($s1Res -match '(?i)\s-(eq|ne|match|notmatch|like|in|notin|contains)\b|switch|Trim|ToLower|ToUpper|Dictionary|Hashtable') -and @($s1Mod -split "`n" | Where-Object { $_ -notmatch '^\s*#' -and $_ -match 'phoenix/discovery-runtime:' }).Count -eq 2 -and $iAud1 -ge 0 -and $iAud1 -lt $iTag1 -and $iTag1 -lt $iGate1)
+    $t3 = $null; $e3 = $null; $a3 = [System.Management.Automation.Language.Parser]::ParseFile($entry, [ref]$t3, [ref]$e3)
+    $rp = @($a3.ParamBlock.Parameters | Where-Object { $_.Name.VariablePath.UserPath -ceq 'RuntimeImageTag' })
+    $rpAttrs = if ($rp.Count -eq 1) { @($rp[0].Attributes | ForEach-Object { $_.Extent.Text }) } else { @() }
+    $entry3 = Get-Content -Raw -LiteralPath $entry
+    Test-Case 'S1 static (entry point): -RuntimeImageTag is a plain [string] (no ValidateSet, which ignores case; no default; not required; no prompt), passed on only when given, the AuditConfig pass-on and the @extra call are unchanged, and the entry reads no environment variable' ($rp.Count -eq 1 -and $null -eq $rp[0].DefaultValue -and $rpAttrs.Count -eq 1 -and $rpAttrs -ccontains '[string]' -and $entry3.Contains("if (`$PSBoundParameters.ContainsKey('RuntimeImageTag')) { `$extra['RuntimeImageTag'] = `$RuntimeImageTag }") -and $entry3.Contains("if (`$PSBoundParameters.ContainsKey('AuditConfig')) { `$extra['AuditConfig'] = `$AuditConfig }") -and $entry3.Contains("'discovery/locks/discovery-run.lock') @extra") -and -not ($entry3 -match '\$env:|Mandatory')) ($rpAttrs -join ',')
+
     # ---------------------------------------------------------------- the verification against the TypeScript vector
     $vector = Join-Path $script:RepoRoot 'packages/discovery-loop/test-vectors/sealed-run'
     if (Test-Path -LiteralPath (Join-Path $vector 'manifest.json')) {
