@@ -1,0 +1,664 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>PROJECT PHOENIX - Demo Viewer</title>
+<style>
+:root {
+  --bg: #0d1117; --panel: #151b24; --panel2: #1b232e; --line: #2a3441; --text: #e6edf3; --muted: #9aa7b6;
+  --accent: #ff7a1a; --accent2: #ffb36b;
+  --ok: #3ddc97; --bad: #ff6b6b; --mix: #ffd166; --unk: #8ab4f8; --warn: #ffd166;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+html { background: var(--bg); }
+body { margin: 0; color: var(--text); background: var(--bg); font-family: var(--sans); line-height: 1.5; font-size: 16px; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 24px 20px 64px; }
+header.hero { padding: 36px 0 20px; border-bottom: 2px solid var(--accent); }
+h1 { margin: 0; font-size: clamp(2rem, 6vw, 3.4rem); letter-spacing: 0.14em; font-weight: 800; }
+h1 span { color: var(--accent); }
+.tagline { margin: 6px 0 0; font-size: clamp(1.05rem, 2.6vw, 1.5rem); color: var(--accent2); }
+.lead { margin: 14px 0 0; color: var(--muted); max-width: 70ch; }
+h2 { margin: 36px 0 12px; font-size: 1.15rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); }
+h2 .n { display: inline-block; min-width: 1.8em; color: var(--muted); }
+h3 { margin: 0 0 8px; font-size: 1rem; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+.grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+.mono { font-family: var(--mono); font-size: 0.88rem; word-break: break-all; }
+.muted { color: var(--muted); }
+button, .filebtn { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 14px; cursor: pointer; }
+button:hover, .filebtn:hover { background: #2a1f14; }
+button:focus-visible, input:focus-visible + .filebtn, .filebtn:focus-within { outline: 3px solid var(--accent2); outline-offset: 2px; }
+input[type=file] { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; }
+.filebtn { display: inline-block; position: relative; }
+.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 12px; }
+.banner { border-radius: 10px; padding: 12px 16px; font-weight: 700; border: 2px solid; margin-bottom: 12px; }
+.banner.synthetic { border-color: var(--mix); color: var(--mix); background: #2a2410; }
+.banner.real { border-color: var(--accent); color: var(--accent2); background: #2a1a0c; }
+.banner.error { border-color: var(--bad); color: var(--bad); background: #2a1215; }
+.banner.warn { border-color: var(--warn); color: var(--warn); background: #2a2410; }
+.labels { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.labels li { border: 1px solid var(--accent); color: var(--accent2); border-radius: 999px; padding: 4px 12px; font-size: 0.9rem; }
+.labels li.missing { border-color: var(--bad); color: var(--bad); }
+dl.kv { display: grid; grid-template-columns: minmax(110px, max-content) 1fr; gap: 4px 14px; margin: 0; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; word-break: break-word; }
+.stat { text-align: center; }
+.stat .num { font-size: 2.2rem; font-weight: 800; line-height: 1.1; }
+.stat .cap { color: var(--muted); font-size: 0.9rem; }
+.stat.o-supports .num { color: var(--ok); } .stat.o-contradicts .num { color: var(--bad); }
+.stat.o-mixed .num { color: var(--mix); } .stat.o-inconclusive .num { color: var(--unk); }
+.flow { display: grid; gap: 10px; grid-template-columns: repeat(4, 1fr); }
+.flow .step { background: var(--panel); border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 8px; padding: 12px; position: relative; }
+.flow .step b { display: block; margin-bottom: 4px; }
+.flow .step small { color: var(--muted); }
+.badge { display: inline-block; border: 2px solid; border-radius: 6px; padding: 1px 10px; font-weight: 700; font-family: var(--mono); font-size: 0.9rem; }
+.badge.o-supports { color: var(--ok); border-color: var(--ok); }
+.badge.o-contradicts { color: var(--bad); border-color: var(--bad); }
+.badge.o-mixed { color: var(--mix); border-color: var(--mix); }
+.badge.o-inconclusive { color: var(--unk); border-color: var(--unk); }
+.badge.o-other { color: var(--muted); border-color: var(--muted); }
+.claim { margin-bottom: 22px; padding: 0; overflow: hidden; }
+.claim > .head { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; padding: 12px 16px; background: var(--panel2); border-bottom: 1px solid var(--line); }
+.claim > .head .cid { font-family: var(--mono); font-weight: 800; color: var(--accent2); }
+.claim .body { padding: 16px; display: grid; gap: 14px; }
+.sub { border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: #11171f; }
+.sub > h3 { color: var(--accent2); font-size: 0.82rem; letter-spacing: 0.06em; text-transform: uppercase; }
+.sub.hyp { border-left: 4px solid var(--mix); }
+.sub.obs { border-left: 4px solid var(--accent); }
+.axes { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.axis { border: 1px solid var(--line); border-radius: 8px; padding: 10px; background: #11171f; }
+.axis > h3 { font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.axis .note { color: var(--muted); font-size: 0.86rem; margin-top: 6px; }
+.chip { display: inline-block; border: 1px solid var(--line); border-radius: 6px; padding: 0 8px; margin: 2px 4px 2px 0; font-family: var(--mono); font-size: 0.85rem; }
+.chip.verified { border-color: var(--ok); color: var(--ok); }
+.chip.bad { border-color: var(--bad); color: var(--bad); }
+table.t { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+table.t th, table.t td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; font-family: var(--mono); }
+.exp { border-top: 1px dashed var(--line); padding-top: 12px; display: grid; gap: 10px; }
+.exp:first-child { border-top: 0; padding-top: 0; }
+.twocol { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+.explain { border-left: 4px solid var(--unk); background: #101a2a; padding: 8px 12px; border-radius: 4px; font-size: 0.95rem; }
+ul.plain { margin: 0; padding-left: 1.2em; }
+ul.plain li { margin: 4px 0; }
+footer { margin-top: 40px; color: var(--muted); font-size: 0.85rem; border-top: 1px solid var(--line); padding-top: 12px; }
+@media (max-width: 760px) { .flow { grid-template-columns: 1fr; } .wrap { padding: 14px 12px 48px; } dl.kv { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hero">
+    <h1>PROJECT <span>PHOENIX</span></h1>
+    <p class="tagline">Resurrect the system. Rediscover its rules.</p>
+    <p class="lead">This viewer shows how a hypothesis about a legacy system's behavior is checked against observed HTTP responses. The hypotheses in the bundled demo run are written by hand. No AI discovery is shown or claimed.</p>
+  </header>
+
+  <h2><span class="n">1</span>Data and run</h2>
+  <div id="banner"></div>
+  <div class="panel">
+    <ul class="labels" id="labels" aria-label="Required labels"></ul>
+    <div class="controls">
+      <span style="position:relative">
+        <input type="file" id="file" accept=".json,application/json" aria-label="Choose a local JSON file">
+        <label for="file" class="filebtn">Choose local JSON file</label>
+      </span>
+      <button type="button" id="loadSample">Show synthetic sample</button>
+      <span class="muted" id="fileInfo">Reads a file you choose on this computer. Nothing is sent anywhere.</span>
+    </div>
+    <p class="muted" style="margin-bottom:0">For the real demo run, choose <span class="mono">docs/demo/data/demo-d2c-run.json</span>. The page opens with the synthetic sample so that the layout is never empty; the sample is not an observation.</p>
+    <dl class="kv" id="runInfo" style="margin-top:14px"></dl>
+  </div>
+
+  <h2><span class="n">2</span>Overview</h2>
+  <div class="grid" id="stats"></div>
+  <p class="muted" id="statsNote"></p>
+
+  <h2><span class="n">3</span>How a rule is tested</h2>
+  <div class="flow">
+    <div class="step"><b>1 Hypothesis</b><small>A claim: a condition and its predicted effect. In this demo it is a human-written Mock fixture.</small></div>
+    <div class="step"><b>2 Experiment</b><small>A concrete HTTP request chosen to test the claim, with a human-written expectation made before the run.</small></div>
+    <div class="step"><b>3 Observation</b><small>The response the legacy system actually returned, compared with the hypothesis prediction by the Comparator.</small></div>
+    <div class="step"><b>4 Evidence</b><small>Source and experiment evidence are recorded next to the claim. Neither is approval, and neither proves the business rule is correct.</small></div>
+  </div>
+
+  <h2><span class="n">4</span>Claims and experiments</h2>
+  <div id="claims"></div>
+
+  <h2><span class="n">5</span>Limits and provenance</h2>
+  <div class="grid" id="limits"></div>
+
+  <footer>Local, offline viewer. It loads no external resources, makes no network requests, and cannot create or change an approval. Values from loaded files are shown as plain text.</footer>
+</div>
+
+<script type="application/json" id="synthetic-sample">
+{
+  "schema": "phoenix-demo-d2c-run/1",
+  "syntheticSample": true,
+  "labels": ["SYNTHETIC SAMPLE (not a real observation)", "Not an acceptance of M4/M5/MVP"],
+  "runId": "SYNTHETIC-SAMPLE-0000",
+  "imageId": "synthetic-no-image",
+  "provider": "synthetic-sample",
+  "mockFixtureSet": "synthetic-layout-sample",
+  "iterations": 1,
+  "terminationReason": "synthetic",
+  "approvalNote": "Synthetic sample: no approval exists.",
+  "expectedNote": "Synthetic sample: every value is invented to exercise the layout. Nothing here was observed.",
+  "claims": [
+    {
+      "claimId": "syn-clm-1", "claimRevisionId": "syn-clm-1-r1",
+      "condition": "An invented rule: a request with quantity 10 or more.",
+      "effect": "The invented service answers 201 and adds one free item.",
+      "origin": { "recorded": "ai-inferred", "note": "Synthetic sample text. Nothing was produced by an AI." },
+      "sourceEvidence": { "kind": "source", "citationResults": ["verified", "verified"] },
+      "approval": "not_verified"
+    },
+    {
+      "claimId": "syn-clm-2", "claimRevisionId": "syn-clm-2-r1",
+      "condition": "An invented rule: a request with quantity 5 or more.",
+      "effect": "The invented service answers 201 and adds one free item.",
+      "origin": { "recorded": "ai-inferred", "note": "Synthetic sample text. Nothing was produced by an AI." },
+      "sourceEvidence": { "kind": "source", "citationResults": ["verified", "not_found"] },
+      "approval": "none"
+    },
+    {
+      "claimId": "syn-clm-3", "claimRevisionId": "syn-clm-3-r1",
+      "condition": "An invented rule: a request with quantity exactly 7.",
+      "effect": "The invented service answers 201 and adds two free items.",
+      "origin": { "recorded": "human-authored", "note": "Synthetic sample text." },
+      "sourceEvidence": { "kind": "source", "citationResults": ["verified"] },
+      "approval": "not_verified"
+    },
+    {
+      "claimId": "syn-clm-4", "claimRevisionId": "syn-clm-4-r1",
+      "condition": "An invented rule: a request with quantity 0.",
+      "effect": "The invented service answers 400.",
+      "origin": { "recorded": "ai-inferred", "note": "Synthetic sample text. Nothing was produced by an AI." },
+      "sourceEvidence": { "kind": "source", "citationResults": [] },
+      "approval": "not_verified"
+    }
+  ],
+  "experiments": [
+    {
+      "experimentId": "syn-exp-1", "localKey": "syn_qty_10", "targetClaim": "syn-clm-1",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "A", "quantity": 10 } ] },
+      "expected": { "description": "Synthetic: one free item", "free_items": 1, "experimentEvidenceOutcome": "supports" },
+      "observed": { "outcome": "executed", "responseCount": 1, "status": 201, "success": true, "free_items": 1, "error": null },
+      "comparator": { "result": "match", "differencePaths": [] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "supports" }
+    },
+    {
+      "experimentId": "syn-exp-2", "localKey": "syn_qty_5", "targetClaim": "syn-clm-2",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "A", "quantity": 5 } ] },
+      "expected": { "description": "Synthetic: no free item", "free_items": 0, "experimentEvidenceOutcome": "contradicts" },
+      "observed": { "outcome": "executed", "responseCount": 1, "status": 201, "success": true, "free_items": 0, "error": null },
+      "comparator": { "result": "mismatch", "differencePaths": ["data.free_items"] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "contradicts" }
+    },
+    {
+      "experimentId": "syn-exp-3a", "localKey": "syn_qty_7_a", "targetClaim": "syn-clm-3",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "A", "quantity": 7 } ] },
+      "expected": { "description": "Synthetic: two free items", "free_items": 2, "experimentEvidenceOutcome": "supports" },
+      "observed": { "outcome": "executed", "responseCount": 1, "status": 201, "success": true, "free_items": 2, "error": null },
+      "comparator": { "result": "match", "differencePaths": [] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "supports" }
+    },
+    {
+      "experimentId": "syn-exp-3b", "localKey": "syn_qty_7_b", "targetClaim": "syn-clm-3",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "B", "quantity": 7 } ] },
+      "expected": { "description": "Synthetic: two free items", "free_items": 2, "experimentEvidenceOutcome": "contradicts" },
+      "observed": { "outcome": "executed", "responseCount": 1, "status": 201, "success": true, "free_items": 1, "error": null },
+      "comparator": { "result": "mismatch", "differencePaths": ["data.free_items"] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "contradicts" }
+    },
+    {
+      "experimentId": "syn-exp-5", "localKey": "syn_qty_6", "targetClaim": "syn-clm-2",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "A", "quantity": 6 } ] },
+      "expected": { "description": "Synthetic: one free item", "free_items": 1, "experimentEvidenceOutcome": "mixed" },
+      "observed": { "outcome": "executed", "responseCount": 1, "status": 201, "success": true, "free_items": 1, "note": "synthetic partial result" },
+      "comparator": { "result": "mismatch", "differencePaths": ["data.note"] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "mixed" }
+    },
+    {
+      "experimentId": "syn-exp-4", "localKey": "syn_qty_0", "targetClaim": "syn-clm-4",
+      "request": { "method": "POST", "path": "/synthetic", "lines": [ { "item": "A", "quantity": 0 } ] },
+      "expected": { "description": "Synthetic: status 400", "status": 400, "experimentEvidenceOutcome": "inconclusive" },
+      "observed": { "outcome": "not_executed", "responseCount": 0, "status": null, "success": null, "error": null },
+      "comparator": { "result": "not_compared", "differencePaths": [] },
+      "experimentEvidence": { "kind": "experiment", "outcome": "inconclusive" }
+    }
+  ]
+}
+</script>
+
+<script>
+(function () {
+  'use strict';
+
+  var SCHEMA = 'phoenix-demo-d2c-run/1';
+  var MAX_BYTES = 2 * 1024 * 1024;
+  var LBL_MOCK = 'Mock hypothesis (human-written fixture, NOT an AI discovery)';
+  var LBL_OBS = 'Observed (real HTTP response, Comparator verdict)';
+  var LBL_ITER = '1 iteration: no revision after a contradiction';
+  var LBL_ACC = 'Not an acceptance of M4/M5/MVP';
+  var LBL_R2122 = 'Obtained under the provisional transition (R21.22)';
+  var LBL_SYN = 'SYNTHETIC SAMPLE (not a real observation)';
+  var REQUIRED = [LBL_MOCK, LBL_OBS, LBL_ITER, LBL_ACC, LBL_R2122];
+  var OUTCOMES = ['supports', 'contradicts', 'mixed', 'inconclusive'];
+  var SKIP_EXPECTED = { description: true, experimentEvidenceOutcome: true };
+
+  function byId(id) { return document.getElementById(id); }
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) { e.className = cls; }
+    if (text !== undefined && text !== null) { e.textContent = String(text); }
+    return e;
+  }
+  function add(parent, child) { parent.appendChild(child); return child; }
+  function clear(node) { while (node.firstChild) { node.removeChild(node.firstChild); } }
+  function isObj(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+  function fmt(v) {
+    if (v === null) { return 'null'; }
+    if (v === undefined) { return '(not present)'; }
+    if (typeof v === 'object') { return JSON.stringify(v); }
+    return String(v);
+  }
+  function outcomeClass(o) {
+    return OUTCOMES.indexOf(o) >= 0 ? 'o-' + o : 'o-other';
+  }
+  function badge(value) { return el('span', 'badge ' + outcomeClass(value), fmt(value)); }
+  function kv(parent, pairs) {
+    var dl = add(parent, el('dl', 'kv'));
+    for (var i = 0; i < pairs.length; i++) {
+      add(dl, el('dt', null, pairs[i][0]));
+      var dd = add(dl, el('dd'));
+      if (pairs[i][1] instanceof Node) { dd.appendChild(pairs[i][1]); } else { dd.textContent = fmt(pairs[i][1]); }
+    }
+    return dl;
+  }
+  function kvObject(parent, obj, skip) {
+    var pairs = [];
+    if (isObj(obj)) {
+      var keys = Object.keys(obj);
+      for (var i = 0; i < keys.length; i++) {
+        if (skip && skip[keys[i]]) { continue; }
+        pairs.push([keys[i], obj[keys[i]]]);
+      }
+    }
+    if (pairs.length === 0) { add(parent, el('div', 'muted', '(no fields)')); return null; }
+    return kv(parent, pairs);
+  }
+  function sub(parent, cls, title) {
+    var s = add(parent, el('section', 'sub ' + cls));
+    add(s, el('h3', null, title));
+    return s;
+  }
+
+  function validate(data) {
+    if (!isObj(data)) { return 'The file is not a JSON object.'; }
+    if (data.schema !== SCHEMA) { return 'Unsupported schema. Expected "' + SCHEMA + '".'; }
+    if (!Array.isArray(data.claims)) { return 'The file has no "claims" array.'; }
+    if (!Array.isArray(data.experiments)) { return 'The file has no "experiments" array.'; }
+    return null;
+  }
+
+  function modeOf(data) {
+    if (data.syntheticSample === true) { return 'synthetic'; }
+    var labels = Array.isArray(data.labels) ? data.labels : [];
+    var missing = [];
+    for (var i = 0; i < REQUIRED.length; i++) { if (labels.indexOf(REQUIRED[i]) < 0) { missing.push(REQUIRED[i]); } }
+    if (missing.length === 0 && data.provider === 'mock' && data.iterations === 1) { return 'standard'; }
+    return 'loaded';
+  }
+  function missingLabels(data) {
+    var labels = Array.isArray(data.labels) ? data.labels : [];
+    var out = [];
+    for (var i = 0; i < REQUIRED.length; i++) { if (labels.indexOf(REQUIRED[i]) < 0) { out.push(REQUIRED[i]); } }
+    return out;
+  }
+
+  function renderBanner(mode, data, sourceName) {
+    var b = byId('banner');
+    clear(b);
+    if (mode === 'synthetic') {
+      add(b, el('div', 'banner synthetic', LBL_SYN + ' - invented values for layout only. Do not read any number below as an observation.'));
+    } else if (mode === 'standard') {
+      add(b, el('div', 'banner real', 'LOADED RUN: ' + sourceName + ' - Mock hypotheses with observed HTTP responses (the file carries all required labels).'));
+    } else {
+      var miss = missingLabels(data);
+      var msg = 'LOADED FILE: ' + sourceName + ' - provenance is whatever the file states; this viewer cannot verify it.';
+      if (miss.length > 0) { msg += ' Required labels missing from the file: ' + miss.join(' | ') + '.'; }
+      if (data.provider !== 'mock') { msg += ' Provider is "' + fmt(data.provider) + '", not "mock".'; }
+      if (data.iterations !== 1) { msg += ' Iterations: ' + fmt(data.iterations) + '.'; }
+      add(b, el('div', 'banner warn', msg));
+    }
+  }
+
+  function renderLabels(mode, data) {
+    var ul = byId('labels');
+    clear(ul);
+    var labels = [];
+    if (mode === 'synthetic') {
+      labels = [LBL_SYN, LBL_ACC];
+      add(ul, el('li', null, labels[0]));
+      add(ul, el('li', null, labels[1]));
+      return;
+    }
+    var present = Array.isArray(data.labels) ? data.labels : [];
+    for (var i = 0; i < REQUIRED.length; i++) {
+      var ok = present.indexOf(REQUIRED[i]) >= 0;
+      add(ul, el('li', ok ? null : 'missing', ok ? REQUIRED[i] : 'MISSING: ' + REQUIRED[i]));
+    }
+    for (var j = 0; j < present.length; j++) {
+      if (REQUIRED.indexOf(present[j]) < 0) { add(ul, el('li', null, fmt(present[j]))); }
+    }
+  }
+
+  function renderRunInfo(data) {
+    var d = byId('runInfo');
+    clear(d);
+    var pairs = [
+      ['Run ID', data.runId], ['Image ID', data.imageId], ['Provider', data.provider],
+      ['Mock fixture set', data.mockFixtureSet], ['Iterations', data.iterations],
+      ['Termination reason', data.terminationReason], ['Schema', data.schema]
+    ];
+    for (var i = 0; i < pairs.length; i++) {
+      add(d, el('dt', null, pairs[i][0]));
+      add(d, el('dd', 'mono', fmt(pairs[i][1])));
+    }
+  }
+
+  function countBy(list, fn) {
+    var m = {};
+    for (var i = 0; i < list.length; i++) { var k = fn(list[i]); m[k] = (m[k] || 0) + 1; }
+    return m;
+  }
+
+  function renderStats(data) {
+    var g = byId('stats');
+    clear(g);
+    var exps = data.experiments;
+    var byOutcome = countBy(exps, function (e) { return isObj(e.experimentEvidence) ? fmt(e.experimentEvidence.outcome) : '(none)'; });
+    var cmp = countBy(exps, function (e) { return isObj(e.comparator) ? fmt(e.comparator.result) : '(none)'; });
+    function stat(num, cap, cls) {
+      var s = add(g, el('div', 'panel stat ' + (cls || '')));
+      add(s, el('div', 'num', num));
+      add(s, el('div', 'cap', cap));
+    }
+    stat(data.claims.length, 'claims');
+    stat(exps.length, 'experiments');
+    for (var i = 0; i < OUTCOMES.length; i++) { stat(byOutcome[OUTCOMES[i]] || 0, 'experiment evidence: ' + OUTCOMES[i], 'o-' + OUTCOMES[i]); }
+    var other = 0;
+    var keys = Object.keys(byOutcome);
+    for (var k = 0; k < keys.length; k++) { if (OUTCOMES.indexOf(keys[k]) < 0) { other += byOutcome[keys[k]]; } }
+    if (other > 0) { stat(other, 'experiment evidence: other or missing'); }
+    stat(cmp.match || 0, 'Comparator: match');
+    stat(cmp.mismatch || 0, 'Comparator: mismatch');
+    var note = byId('statsNote');
+    note.textContent = 'Counts are per experiment and are shown side by side. There is no combined score: origin, source evidence, experiment evidence and approval stay separate.';
+  }
+
+  function requestView(parent, req) {
+    if (!isObj(req)) { add(parent, el('div', 'muted', '(no request recorded)')); return; }
+    kv(parent, [['Method', req.method], ['Path', req.path]]);
+    if (Array.isArray(req.lines) && req.lines.length > 0 && isObj(req.lines[0])) {
+      var cols = [];
+      for (var i = 0; i < req.lines.length; i++) {
+        var ks = isObj(req.lines[i]) ? Object.keys(req.lines[i]) : [];
+        for (var j = 0; j < ks.length; j++) { if (cols.indexOf(ks[j]) < 0) { cols.push(ks[j]); } }
+      }
+      var t = add(parent, el('table', 't'));
+      var thead = add(t, el('thead'));
+      var hr = add(thead, el('tr'));
+      for (var c = 0; c < cols.length; c++) { add(hr, el('th', null, cols[c])); }
+      var tb = add(t, el('tbody'));
+      for (var r = 0; r < req.lines.length; r++) {
+        var tr = add(tb, el('tr'));
+        for (var c2 = 0; c2 < cols.length; c2++) { add(tr, el('td', null, isObj(req.lines[r]) ? fmt(req.lines[r][cols[c2]]) : '(not an object)')); }
+      }
+    } else if (req.lines !== undefined) {
+      kv(parent, [['Lines', req.lines]]);
+    }
+  }
+
+  function explain(exp) {
+    var ex = isObj(exp.expected) ? exp.expected : {};
+    var ob = isObj(exp.observed) ? exp.observed : {};
+    var cmp = isObj(exp.comparator) ? exp.comparator : {};
+    var agree = [];
+    var differ = [];
+    var keys = Object.keys(ex);
+    for (var i = 0; i < keys.length; i++) {
+      if (SKIP_EXPECTED[keys[i]]) { continue; }
+      if (!Object.prototype.hasOwnProperty.call(ob, keys[i])) { continue; }
+      if (JSON.stringify(ex[keys[i]]) === JSON.stringify(ob[keys[i]])) { agree.push(keys[i] + ' = ' + fmt(ob[keys[i]])); }
+      else { differ.push(keys[i] + ': expected ' + fmt(ex[keys[i]]) + ', observed ' + fmt(ob[keys[i]])); }
+    }
+    var parts = [];
+    if (agree.length > 0) { parts.push('Pre-run expectation vs observation: agree on ' + agree.join(', ') + '.'); }
+    if (differ.length > 0) { parts.push('Pre-run expectation vs observation: differ on ' + differ.join('; ') + '.'); }
+    if (cmp.result === 'mismatch') {
+      var paths = Array.isArray(cmp.differencePaths) && cmp.differencePaths.length > 0 ? ' at ' + cmp.differencePaths.join(', ') : '';
+      parts.push('Comparator: the observation does not match the hypothesis prediction' + paths + '.');
+      if (agree.length > 0 && differ.length === 0) {
+        parts.push('These are two separate comparisons. The human expectation was met, and the hypothesis prediction was not, so this experiment is evidence against the claim.');
+      }
+    } else if (cmp.result === 'match') {
+      parts.push('Comparator: the observation matches the hypothesis prediction.');
+    }
+    return parts;
+  }
+
+  function experimentView(parent, exp, claim, mode) {
+    var box = add(parent, el('div', 'exp'));
+    var head = add(box, el('div'));
+    add(head, el('strong', 'mono', exp.experimentId));
+    add(head, el('span', 'muted', '  ' + fmt(exp.localKey)));
+
+    var twocol = add(box, el('div', 'twocol'));
+
+    var s1 = sub(twocol, '', 'Experiment');
+    kv(s1, [['Experiment ID', exp.experimentId], ['Local key', exp.localKey], ['Target claim', exp.targetClaim]]);
+
+    var s2 = sub(twocol, '', 'HTTP request');
+    requestView(s2, exp.request);
+
+    var s3 = sub(twocol, 'hyp', 'Hypothesis prediction');
+    add(s3, el('div', 'muted', 'What the claim says should happen (its effect text). The Comparator checks the observation against this.'));
+    add(s3, el('div', null, fmt(claim ? claim.effect : undefined)));
+
+    var s4 = sub(twocol, '', 'Pre-run expectation (demo experiment)');
+    add(s4, el('div', 'muted', 'Written by a human before the run. This is separate from the hypothesis prediction.'));
+    if (isObj(exp.expected)) {
+      add(s4, el('div', null, fmt(exp.expected.description)));
+      kvObject(s4, exp.expected, SKIP_EXPECTED);
+      if (exp.expected.experimentEvidenceOutcome !== undefined) {
+        kv(s4, [['Expected evidence outcome', exp.expected.experimentEvidenceOutcome]]);
+      }
+    } else { add(s4, el('div', 'muted', '(none recorded)')); }
+
+    var obsTitle = mode === 'synthetic' ? 'Synthetic observation (NOT a real HTTP response)' : (mode === 'standard' ? LBL_OBS : 'Observed HTTP response (as recorded in the file)');
+    var s5 = sub(box, 'obs', obsTitle);
+    if (mode !== 'synthetic') { add(s5, el('div', 'muted', 'Observed HTTP response')); }
+    kvObject(s5, exp.observed, null);
+
+    var s6 = sub(box, 'obs', 'Comparator verdict');
+    var cmp = isObj(exp.comparator) ? exp.comparator : {};
+    kv(s6, [['Comparator verdict', cmp.result === undefined ? '(none)' : cmp.result]]);
+    var paths = Array.isArray(cmp.differencePaths) ? cmp.differencePaths : null;
+    kv(s6, [['Mismatch paths', paths === null ? '(not present)' : (paths.length === 0 ? 'none' : paths.join(', '))]]);
+    var notes = explain(exp);
+    if (notes.length > 0) {
+      var ex = add(s6, el('div', 'explain'));
+      for (var i = 0; i < notes.length; i++) { add(ex, el('div', null, notes[i])); }
+    }
+    return box;
+  }
+
+  function sourceEvidenceView(parent, se) {
+    if (!isObj(se)) { add(parent, el('div', null, 'absent (no source evidence in the file)')); return; }
+    var results = Array.isArray(se.citationResults) ? se.citationResults : [];
+    if (results.length === 0) { add(parent, el('div', null, 'No citation results recorded.')); }
+    var good = 0;
+    var line = add(parent, el('div'));
+    for (var i = 0; i < results.length; i++) {
+      var r = fmt(results[i]);
+      if (r === 'verified') { good++; }
+      add(line, el('span', 'chip ' + (r === 'verified' ? 'verified' : 'bad'), r));
+    }
+    if (results.length > 0) { add(parent, el('div', 'note', good + ' of ' + results.length + ' listed citations are "verified" (a count of the listed results, not a score).')); }
+    add(parent, el('div', 'note', 'Citation check only: the cited text exists. It does not show the rule is correct.'));
+  }
+
+  function claimView(parent, claim, data, mode) {
+    var card = add(parent, el('article', 'panel claim'));
+    var head = add(card, el('div', 'head'));
+    add(head, el('span', 'cid', 'Claim ID: ' + fmt(claim.claimId)));
+    add(head, el('span', 'muted mono', fmt(claim.claimRevisionId)));
+
+    var body = add(card, el('div', 'body'));
+    var hypTitle = mode === 'synthetic' ? 'Synthetic hypothesis (invented for layout)' : (mode === 'standard' ? LBL_MOCK : 'Hypothesis (as recorded in the file)');
+    var h = sub(body, 'hyp', hypTitle);
+    add(h, el('div', 'muted', 'Hypothesis'));
+    kv(h, [['Condition', claim.condition], ['Predicted effect', claim.effect]]);
+
+    var exps = [];
+    for (var i = 0; i < data.experiments.length; i++) {
+      if (isObj(data.experiments[i]) && data.experiments[i].targetClaim === claim.claimId) { exps.push(data.experiments[i]); }
+    }
+    if (exps.length === 0) { add(body, el('div', 'sub', 'No experiment in the file targets this claim.')); }
+    for (var e = 0; e < exps.length; e++) { experimentView(body, exps[e], claim, mode); }
+
+    var axes = add(body, el('div', 'axes'));
+
+    var a1 = add(axes, el('div', 'axis'));
+    add(a1, el('h3', null, 'Origin'));
+    var org = isObj(claim.origin) ? claim.origin : {};
+    add(a1, el('div', 'mono', 'recorded: ' + fmt(org.recorded)));
+    if (org.recorded === 'ai-inferred' && data.provider === 'mock') {
+      add(a1, el('div', 'note', 'Recorded as ai-inferred, but in this run the text came from the Mock provider reading a human-written fixture. It is NOT an AI discovery.'));
+    }
+    if (org.note !== undefined) { add(a1, el('div', 'note', fmt(org.note))); }
+
+    var a2 = add(axes, el('div', 'axis'));
+    add(a2, el('h3', null, 'Source evidence'));
+    sourceEvidenceView(a2, claim.sourceEvidence);
+
+    var a3 = add(axes, el('div', 'axis'));
+    add(a3, el('h3', null, 'Experiment evidence'));
+    if (exps.length === 0) { add(a3, el('div', null, 'absent (no experiment for this claim)')); }
+    for (var x = 0; x < exps.length; x++) {
+      var row = add(a3, el('div'));
+      add(row, el('span', 'mono', fmt(exps[x].experimentId) + ': '));
+      add(row, badge(isObj(exps[x].experimentEvidence) ? exps[x].experimentEvidence.outcome : '(none)'));
+    }
+    add(a3, el('div', 'note', 'Observed behavior of the running system. Not approval, and not proof that the business rule is correct.'));
+
+    var a4 = add(axes, el('div', 'axis'));
+    add(a4, el('h3', null, 'Approval'));
+    add(a4, el('div', 'mono', fmt(claim.approval)));
+    add(a4, el('div', 'note', 'Shown as recorded. This viewer cannot create or change an approval.'));
+    return card;
+  }
+
+  function renderClaims(data, mode) {
+    var c = byId('claims');
+    clear(c);
+    if (data.claims.length === 0) { add(c, el('div', 'panel', 'The file has no claims.')); return; }
+    for (var i = 0; i < data.claims.length; i++) {
+      if (!isObj(data.claims[i])) { add(c, el('div', 'panel', 'Claim #' + (i + 1) + ' is not an object and is skipped.')); continue; }
+      claimView(c, data.claims[i], data, mode);
+    }
+  }
+
+  function renderLimits(data, mode) {
+    var g = byId('limits');
+    clear(g);
+    function box(title, lines) {
+      var p = add(g, el('div', 'panel'));
+      add(p, el('h3', null, title));
+      var ul = add(p, el('ul', 'plain'));
+      for (var i = 0; i < lines.length; i++) { add(ul, el('li', null, lines[i])); }
+    }
+    box('What this does not show', [
+      'No AI discovery, AI hypothesis revision, or AI-found business rule. The hypotheses are human-written Mock fixtures.',
+      '1 iteration only. After a contradiction the hypothesis was not revised.',
+      'Three experiments against one demo runtime of a small sample system. This is not a general result.',
+      'Evaluation axes A and B are not part of this data. No evaluation score is shown or computed.'
+    ]);
+    box('Data provenance', [
+      'Mode: ' + (mode === 'synthetic' ? 'synthetic sample (invented values)' : 'loaded file'),
+      'Provider: ' + fmt(data.provider) + '; fixture set: ' + fmt(data.mockFixtureSet),
+      fmt(data.expectedNote),
+      fmt(data.approvalNote)
+    ]);
+    box('Status', [
+      LBL_R2122,
+      LBL_ACC,
+      'Source evidence and experiment evidence do not establish that a business rule is correct. Only a recorded human approval does, and none is claimed here.'
+    ]);
+  }
+
+  function show(data, sourceName) {
+    var err = validate(data);
+    if (err !== null) {
+      var b = byId('banner');
+      clear(b);
+      add(b, el('div', 'banner error', 'Cannot display this file: ' + err));
+      return false;
+    }
+    var mode = modeOf(data);
+    renderBanner(mode, data, sourceName);
+    renderLabels(mode, data);
+    renderRunInfo(data);
+    renderStats(data);
+    renderClaims(data, mode);
+    renderLimits(data, mode);
+    return true;
+  }
+
+  function showSample() {
+    var raw = byId('synthetic-sample').textContent;
+    show(JSON.parse(raw), 'synthetic sample');
+    byId('fileInfo').textContent = 'Showing the embedded synthetic sample.';
+  }
+
+  function onFile(ev) {
+    var f = ev.target.files && ev.target.files[0];
+    if (!f) { return; }
+    if (f.size > MAX_BYTES) {
+      var b = byId('banner');
+      clear(b);
+      add(b, el('div', 'banner error', 'File too large (limit 2 MB).'));
+      return;
+    }
+    var reader = new FileReader();
+    reader.onerror = function () {
+      var b2 = byId('banner');
+      clear(b2);
+      add(b2, el('div', 'banner error', 'The file could not be read.'));
+    };
+    reader.onload = function () {
+      var text = String(reader.result);
+      if (text.charCodeAt(0) === 0xFEFF) { text = text.slice(1); }
+      var data;
+      try { data = JSON.parse(text); } catch (e) {
+        var b3 = byId('banner');
+        clear(b3);
+        add(b3, el('div', 'banner error', 'The file is not valid JSON.'));
+        return;
+      }
+      if (show(data, f.name)) { byId('fileInfo').textContent = 'Showing: ' + f.name + ' (' + f.size + ' bytes). Read locally; nothing is sent.'; }
+    };
+    reader.readAsText(f);
+  }
+
+  byId('file').addEventListener('change', onFile);
+  byId('loadSample').addEventListener('click', function () { byId('file').value = ''; showSample(); });
+  showSample();
+}());
+</script>
+</body>
+</html>
