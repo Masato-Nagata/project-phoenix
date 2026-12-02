@@ -2,7 +2,7 @@
 # Independent of the discovery-runtime image: no packages/, no lease, no runtime entry point. Shares only the pinned base.
 #
 # Build (C2, needs its own approval): docker build --pull=false --network none ... with the context
-# F:\Development\projects\phoenix-evidence-m5-4c\ctx that holds exactly: .dockerignore, package.json, dist/**.
+# <build-context-dir> (a directory outside the repository) that holds exactly: .dockerignore, package.json, dist/**.
 # NOTE: `--network none` restricts the network of RUN instructions only. It does NOT prove that BuildKit itself makes no
 # registry request (for example metadata resolution of the FROM line). Complete offline operation is not claimed; the
 # build log is inspected after the build and the result is reported as measured or not measured.

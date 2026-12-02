@@ -22,7 +22,7 @@
 .EXAMPLE
   Add-ApprovalRecord.ps1 -Approver 'Name' -Decision approved -Target gate:override-apply -Rationale 'text' -Actor human
 .EXAMPLE
-  Add-ApprovalRecord.ps1 -Verify -AnchorPath 'D:\keep\phoenix-approval-anchor.json'
+  Add-ApprovalRecord.ps1 -Verify -AnchorPath '<absolute-path-outside-the-repository>\phoenix-approval-anchor.json'
 #>
 [CmdletBinding(DefaultParameterSetName = 'Record')]
 param(
