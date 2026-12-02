@@ -22,6 +22,7 @@ export const RUNTIME_SOURCE_ALLOWLIST: readonly string[] = [
   "packages/ai-client/src/json/strictJsonParse.ts",
   "packages/ai-client/src/mock/defaultFixtures.ts",
   "packages/ai-client/src/mock/mockProvider.ts",
+  "packages/ai-client/src/mock/orderManagementDemoFixtures.ts",
   "packages/ai-client/src/provider.ts",
   "packages/ai-client/src/providerError.ts",
   "packages/ai-client/src/providerGuard.ts",

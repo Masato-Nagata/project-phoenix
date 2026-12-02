@@ -48,7 +48,7 @@ export const TEST_API_BASE_ADDRESSES = Object.freeze(["http://127.0.0.1:8056", "
 export type TestApiBaseAddress = (typeof TEST_API_BASE_ADDRESSES)[number];
 
 /** Names of the Mock_Provider fixture sets (a local copy of `MOCK_FIXTURE_SETS` of packages/ai-client; no fallback for another name). */
-export const MOCK_FIXTURE_SET_NAMES = Object.freeze(["default-widget-v1"] as const);
+export const MOCK_FIXTURE_SET_NAMES = Object.freeze(["default-widget-v1", "order-management-demo"] as const);
 export const DEFAULT_MOCK_FIXTURE_SET_NAME = "default-widget-v1" as const;
 
 /** `mask.paths`: at most 64 entries (validateMaskConfig), each of 1 to 128 characters (parseMaskPattern). Duplicates stay allowed. */

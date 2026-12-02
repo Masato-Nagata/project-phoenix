@@ -12,6 +12,7 @@
 // - The citation file is an allowlisted path, but its quote is fictitious on purpose: a citation check against the real file must not
 //   report `supported`, so the quote is not copied from any source file.
 import type { MockFixture } from "./mockProvider.js";
+import { ORDER_MANAGEMENT_DEMO_FIXTURES, ORDER_MANAGEMENT_DEMO_FIXTURE_SET_NAME } from "./orderManagementDemoFixtures.js";
 
 const enc = (text: string): Uint8Array => new TextEncoder().encode(text);
 
@@ -88,4 +89,5 @@ export const DEFAULT_MOCK_FIXTURES: readonly MockFixture[] = Object.freeze([
 /** Named fixture sets. A set name that is not listed is a configuration error (see `createProvider`). */
 export const MOCK_FIXTURE_SETS: Readonly<Record<string, readonly MockFixture[]>> = Object.freeze({
   [DEFAULT_MOCK_FIXTURE_SET_NAME]: DEFAULT_MOCK_FIXTURES,
+  [ORDER_MANAGEMENT_DEMO_FIXTURE_SET_NAME]: ORDER_MANAGEMENT_DEMO_FIXTURES,
 });
